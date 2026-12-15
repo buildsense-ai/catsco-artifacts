@@ -52,6 +52,7 @@ type Config struct {
 	Driver          runtime.Driver
 	Committer       SourceCommitter
 	MaxArchiveBytes int64
+	PlatformAPIURL  string
 }
 
 // Pipeline owns archive extraction, manifest validation, static/dynamic
@@ -62,6 +63,7 @@ type Pipeline struct {
 	driver          runtime.Driver
 	committer       SourceCommitter
 	maxArchiveBytes int64
+	platformAPIURL  string
 }
 
 // NewPipeline constructs a Pipeline.
@@ -76,6 +78,7 @@ func NewPipeline(cfg Config) *Pipeline {
 		driver:          cfg.Driver,
 		committer:       cfg.Committer,
 		maxArchiveBytes: maxBytes,
+		platformAPIURL:  strings.TrimSpace(cfg.PlatformAPIURL),
 	}
 }
 
@@ -188,12 +191,14 @@ func (p *Pipeline) runRelease(
 		}
 
 		inst, startErr := p.driver.Start(ctx, runtime.StartSpec{
-			ArtifactID: art.ID,
-			Slug:       art.Slug,
-			ReleaseID:  rel.ID,
-			SourceDir:  releaseDir,
-			DataDir:    dataDir,
-			Manifest:   manifest,
+			ArtifactID:     art.ID,
+			Slug:           art.Slug,
+			ReleaseID:      rel.ID,
+			SourceDir:      releaseDir,
+			DataDir:        dataDir,
+			Manifest:       manifest,
+			AlwaysOn:       art.AlwaysOn,
+			PlatformAPIURL: p.platformAPIURL,
 		})
 		if inst.BuildLog != "" {
 			rel.BuildLog = appendLog(rel.BuildLog, inst.BuildLog)
@@ -227,9 +232,13 @@ func (p *Pipeline) runRelease(
 		return contract.Artifact{}, rel, err
 	}
 
+	previousLiveID := art.LiveReleaseID
 	updatedArt, liveRel, err := p.store.PromoteRelease(ctx, art.ID, rel.ID, rel.Mode)
 	if err != nil {
 		return contract.Artifact{}, rel, err
+	}
+	if p.driver != nil && previousLiveID != "" && previousLiveID != rel.ID {
+		_ = p.driver.Stop(ctx, art.ID, previousLiveID)
 	}
 	return updatedArt, liveRel, nil
 }
@@ -311,12 +320,14 @@ func (p *Pipeline) Rollback(ctx context.Context, artifactID, targetReleaseID str
 				return contract.Artifact{}, target, fmt.Errorf("prepare persistent data dir: %w", err)
 			}
 			inst, startErr := p.driver.Start(ctx, runtime.StartSpec{
-				ArtifactID: art.ID,
-				Slug:       art.Slug,
-				ReleaseID:  target.ID,
-				SourceDir:  target.StoragePath,
-				DataDir:    dataDir,
-				Manifest:   manifest,
+				ArtifactID:     art.ID,
+				Slug:           art.Slug,
+				ReleaseID:      target.ID,
+				SourceDir:      target.StoragePath,
+				DataDir:        dataDir,
+				Manifest:       manifest,
+				AlwaysOn:       art.AlwaysOn,
+				PlatformAPIURL: p.platformAPIURL,
 			})
 			if startErr != nil {
 				return contract.Artifact{}, target, &RuntimeError{
@@ -328,9 +339,13 @@ func (p *Pipeline) Rollback(ctx context.Context, artifactID, targetReleaseID str
 		}
 	}
 
+	previousLiveID := art.LiveReleaseID
 	updatedArt, liveRel, err := p.store.PromoteRelease(ctx, art.ID, target.ID, target.Mode)
 	if err != nil {
 		return contract.Artifact{}, target, err
+	}
+	if p.driver != nil && previousLiveID != "" && previousLiveID != target.ID {
+		_ = p.driver.Stop(ctx, art.ID, previousLiveID)
 	}
 	return updatedArt, liveRel, nil
 }
