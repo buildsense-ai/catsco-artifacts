@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/buildsense-ai/catsco-artifacts/internal/auth"
+	"github.com/buildsense-ai/catsco-artifacts/internal/gitrepo"
 	"github.com/buildsense-ai/catsco-artifacts/internal/release"
 	"github.com/buildsense-ai/catsco-artifacts/internal/runtime"
 	"github.com/buildsense-ai/catsco-artifacts/internal/store"
@@ -22,12 +23,14 @@ import (
 
 // Config configures the Artifact control-plane and edge-gateway HTTP server.
 type Config struct {
-	Store    store.Store
-	Auth     auth.Verifier
-	Pipeline *release.Pipeline
-	Driver   runtime.Driver
-	Domain   string // e.g. "localhost" or "catsco.ai" -> <slug>.artifact.<domain>
-	Scheme   string // "http" or "https"
+	Store         store.Store
+	Auth          auth.Verifier
+	Pipeline      *release.Pipeline
+	Driver        runtime.Driver
+	Git           *gitrepo.Manager
+	Domain        string // e.g. "localhost" or "catsco.ai" -> <slug>.artifact.<domain>
+	Scheme        string // "http" or "https"
+	PublicBaseURL string // optional base URL for control-plane / Git Smart HTTP URLs
 }
 
 // Server serves both the control-plane API and <slug>.artifact.<domain> subdomain traffic.
@@ -69,6 +72,8 @@ func (s *Server) registerRoutes() {
 	s.api.HandleFunc("POST /v1/apps/{id}/deploy", s.handleDeployArtifact)
 	s.api.HandleFunc("GET /v1/apps/{id}/releases", s.handleListReleases)
 	s.api.HandleFunc("GET /v1/apps/{id}/logs", s.handleGetLogs)
+	s.registerGitAndReleaseRoutes()
+	s.registerActionRoutes()
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -102,8 +107,9 @@ func (s *Server) artifactURL(slug string) string {
 	return fmt.Sprintf("%s://%s.artifact.%s", s.cfg.Scheme, slug, s.cfg.Domain)
 }
 
-func (s *Server) decorateArtifact(art contract.Artifact) contract.Artifact {
+func (s *Server) decorateArtifact(r *http.Request, art contract.Artifact) contract.Artifact {
 	art.URL = s.artifactURL(art.Slug)
+	art.GitURL = s.gitURL(r, art)
 	return art
 }
 
@@ -159,7 +165,15 @@ func (s *Server) handleCreateArtifact(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	writeJSON(w, http.StatusCreated, s.decorateArtifact(art))
+	if s.cfg.Git != nil {
+		if err := s.cfg.Git.InitRepo(r.Context(), art.ID); err != nil {
+			_ = s.cfg.Store.DeleteArtifact(r.Context(), art.ID)
+			writeError(w, http.StatusInternalServerError, "git_error", "failed to initialize artifact repository")
+			return
+		}
+	}
+
+	writeJSON(w, http.StatusCreated, s.decorateArtifact(r, art))
 }
 
 func (s *Server) handleListArtifacts(w http.ResponseWriter, r *http.Request) {
@@ -213,7 +227,7 @@ func (s *Server) handleListArtifacts(w http.ResponseWriter, r *http.Request) {
 			viewer.IsFriend = isFriend
 		}
 		if allowed, _, _ := evaluateAccess(art, viewer); allowed {
-			visible = append(visible, s.decorateArtifact(art))
+			visible = append(visible, s.decorateArtifact(r, art))
 		}
 	}
 
@@ -240,7 +254,7 @@ func (s *Server) handleGetArtifact(w http.ResponseWriter, r *http.Request) {
 		writeError(w, status, "access_denied", reason)
 		return
 	}
-	writeJSON(w, http.StatusOK, s.decorateArtifact(art))
+	writeJSON(w, http.StatusOK, s.decorateArtifact(r, art))
 }
 
 func (s *Server) handleUpdateArtifact(w http.ResponseWriter, r *http.Request) {
@@ -305,7 +319,7 @@ func (s *Server) handleUpdateArtifact(w http.ResponseWriter, r *http.Request) {
 			lc.SetAlwaysOn(updated.ID, updated.AlwaysOn)
 		}
 	}
-	writeJSON(w, http.StatusOK, s.decorateArtifact(updated))
+	writeJSON(w, http.StatusOK, s.decorateArtifact(r, updated))
 }
 
 func (s *Server) handleDeleteArtifact(w http.ResponseWriter, r *http.Request) {
@@ -339,6 +353,9 @@ func (s *Server) handleDeleteArtifact(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.cfg.Driver != nil {
 		_ = s.cfg.Driver.Stop(r.Context(), art.ID, "")
+	}
+	if s.cfg.Git != nil {
+		_ = s.cfg.Git.DeleteRepo(r.Context(), art.ID)
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -445,7 +462,7 @@ func (s *Server) handleDeployArtifact(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusCreated, contract.DeployResponse{
-		Artifact: s.decorateArtifact(updatedArt),
+		Artifact: s.decorateArtifact(r, updatedArt),
 		Release:  rel,
 	})
 }
