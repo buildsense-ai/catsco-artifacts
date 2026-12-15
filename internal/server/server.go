@@ -72,6 +72,7 @@ func (s *Server) registerRoutes() {
 	s.api.HandleFunc("POST /v1/apps/{id}/deploy", s.handleDeployArtifact)
 	s.api.HandleFunc("GET /v1/apps/{id}/releases", s.handleListReleases)
 	s.registerGitAndReleaseRoutes()
+	s.registerActionRoutes()
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
