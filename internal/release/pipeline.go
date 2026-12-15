@@ -99,12 +99,35 @@ func (p *Pipeline) DeployArchive(ctx context.Context, artifactID string, r io.Re
 		}
 	}
 
+	return p.runRelease(ctx, art, "", true, func(releaseDir string) error {
+		return extractArchive(raw, releaseDir)
+	})
+}
+
+// DeployCommit builds, validates, and promotes a new immutable Release from an
+// existing Git commit extracted by extractFn into the Release directory.
+func (p *Pipeline) DeployCommit(ctx context.Context, artifactID, commitSHA string, extractFn func(destDir string) error) (contract.Artifact, contract.Release, error) {
+	art, err := p.store.GetArtifactByID(ctx, artifactID)
+	if err != nil {
+		return contract.Artifact{}, contract.Release{}, err
+	}
+	return p.runRelease(ctx, art, commitSHA, false, extractFn)
+}
+
+func (p *Pipeline) runRelease(
+	ctx context.Context,
+	art contract.Artifact,
+	commitSHA string,
+	commitSource bool,
+	extractFn func(destDir string) error,
+) (contract.Artifact, contract.Release, error) {
 	releaseID := "rel_" + uuid.NewString()
 	releaseDir := filepath.Join(p.dataDir, "releases", art.ID, releaseID)
 
 	rel, err := p.store.CreateRelease(ctx, contract.Release{
 		ID:          releaseID,
 		ArtifactID:  art.ID,
+		CommitSHA:   commitSHA,
 		Mode:        contract.HostingModeStatic,
 		Status:      contract.ReleaseStatusBuilding,
 		StoragePath: releaseDir,
@@ -125,7 +148,7 @@ func (p *Pipeline) DeployArchive(ctx context.Context, artifactID string, r io.Re
 		}
 	}
 
-	if err := extractArchive(raw, releaseDir); err != nil {
+	if err := extractFn(releaseDir); err != nil {
 		return failValidation(err.Error())
 	}
 
@@ -135,18 +158,6 @@ func (p *Pipeline) DeployArchive(ctx context.Context, artifactID string, r io.Re
 	}
 	rel.ManifestJSON = manifestRaw
 	rel.Mode = manifest.Mode()
-
-	if p.committer != nil {
-		sha, commitErr := p.committer.CommitReleaseDir(ctx, art.ID, releaseDir, fmt.Sprintf("deploy release %d (%s)", rel.Version, rel.ID))
-		if commitErr != nil {
-			rel.Status = contract.ReleaseStatusFailed
-			rel.ErrorMessage = commitErr.Error()
-			rel.BuildLog = appendLog(rel.BuildLog, "git commit failed: "+commitErr.Error())
-			_ = p.store.UpdateRelease(ctx, rel)
-			return contract.Artifact{}, rel, commitErr
-		}
-		rel.CommitSHA = sha
-	}
 
 	switch rel.Mode {
 	case contract.HostingModeStatic:
@@ -200,6 +211,18 @@ func (p *Pipeline) DeployArchive(ctx context.Context, artifactID string, r io.Re
 		}
 	}
 
+	if commitSource && p.committer != nil {
+		sha, commitErr := p.committer.CommitReleaseDir(ctx, art.ID, releaseDir, fmt.Sprintf("deploy release %d (%s)", rel.Version, rel.ID))
+		if commitErr != nil {
+			rel.Status = contract.ReleaseStatusFailed
+			rel.ErrorMessage = commitErr.Error()
+			rel.BuildLog = appendLog(rel.BuildLog, "git commit failed: "+commitErr.Error())
+			_ = p.store.UpdateRelease(ctx, rel)
+			return contract.Artifact{}, rel, commitErr
+		}
+		rel.CommitSHA = sha
+	}
+
 	if err := p.store.UpdateRelease(ctx, rel); err != nil {
 		return contract.Artifact{}, rel, err
 	}
@@ -207,6 +230,107 @@ func (p *Pipeline) DeployArchive(ctx context.Context, artifactID string, r io.Re
 	updatedArt, liveRel, err := p.store.PromoteRelease(ctx, art.ID, rel.ID, rel.Mode)
 	if err != nil {
 		return contract.Artifact{}, rel, err
+	}
+	return updatedArt, liveRel, nil
+}
+
+// Rollback atomically switches an Artifact's live traffic back to a chosen
+// previous healthy Release (or the most recent superseded Release when
+// targetReleaseID is empty). For dynamic Releases, the target container is
+// restarted if needed while preserving the Artifact's persistent /data volume.
+func (p *Pipeline) Rollback(ctx context.Context, artifactID, targetReleaseID string) (contract.Artifact, contract.Release, error) {
+	art, err := p.store.GetArtifactByID(ctx, artifactID)
+	if err != nil {
+		return contract.Artifact{}, contract.Release{}, err
+	}
+
+	var target contract.Release
+	targetReleaseID = strings.TrimSpace(targetReleaseID)
+	if targetReleaseID != "" {
+		target, err = p.store.GetRelease(ctx, art.ID, targetReleaseID)
+		if err != nil {
+			return contract.Artifact{}, contract.Release{}, err
+		}
+	} else {
+		rels, err := p.store.ListReleases(ctx, art.ID)
+		if err != nil {
+			return contract.Artifact{}, contract.Release{}, err
+		}
+		var found bool
+		for _, r := range rels {
+			if r.ID != art.LiveReleaseID && r.Status == contract.ReleaseStatusSuperseded {
+				target = r
+				found = true
+				break
+			}
+		}
+		if !found {
+			return contract.Artifact{}, contract.Release{}, &ValidationError{
+				Message: "no previous healthy release available for rollback",
+			}
+		}
+	}
+
+	if target.Status != contract.ReleaseStatusSuperseded && target.Status != contract.ReleaseStatusLive {
+		return contract.Artifact{}, target, &ValidationError{
+			Message:   fmt.Sprintf("cannot roll back to release %s with status %q; only healthy releases can be restored", target.ID, target.Status),
+			ReleaseID: target.ID,
+		}
+	}
+
+	if target.StoragePath == "" {
+		return contract.Artifact{}, target, &ValidationError{
+			Message:   fmt.Sprintf("release %s snapshot is no longer available on disk", target.ID),
+			ReleaseID: target.ID,
+		}
+	}
+	if _, statErr := os.Stat(target.StoragePath); statErr != nil {
+		return contract.Artifact{}, target, &ValidationError{
+			Message:   fmt.Sprintf("release %s snapshot directory is missing: %v", target.ID, statErr),
+			ReleaseID: target.ID,
+		}
+	}
+
+	if target.Mode == contract.HostingModeDynamic {
+		if p.driver == nil {
+			return contract.Artifact{}, target, &RuntimeError{
+				Message:   "dynamic Artifact requires a configured RuntimeDriver, but none is enabled on this server",
+				ReleaseID: target.ID,
+			}
+		}
+		if _, epErr := p.driver.ResolveEndpoint(ctx, art.ID, target.ID); epErr != nil {
+			manifest, err := contract.ParseManifest([]byte(target.ManifestJSON))
+			if err != nil {
+				return contract.Artifact{}, target, &ValidationError{
+					Message:   fmt.Sprintf("invalid manifest on target release %s: %v", target.ID, err),
+					ReleaseID: target.ID,
+				}
+			}
+			dataDir := filepath.Join(p.dataDir, "volumes", art.ID)
+			if err := os.MkdirAll(dataDir, 0o755); err != nil {
+				return contract.Artifact{}, target, fmt.Errorf("prepare persistent data dir: %w", err)
+			}
+			inst, startErr := p.driver.Start(ctx, runtime.StartSpec{
+				ArtifactID: art.ID,
+				Slug:       art.Slug,
+				ReleaseID:  target.ID,
+				SourceDir:  target.StoragePath,
+				DataDir:    dataDir,
+				Manifest:   manifest,
+			})
+			if startErr != nil {
+				return contract.Artifact{}, target, &RuntimeError{
+					Message:   startErr.Error(),
+					ReleaseID: target.ID,
+					BuildLog:  inst.BuildLog,
+				}
+			}
+		}
+	}
+
+	updatedArt, liveRel, err := p.store.PromoteRelease(ctx, art.ID, target.ID, target.Mode)
+	if err != nil {
+		return contract.Artifact{}, target, err
 	}
 	return updatedArt, liveRel, nil
 }

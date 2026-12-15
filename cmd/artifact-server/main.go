@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/buildsense-ai/catsco-artifacts/internal/auth"
+	"github.com/buildsense-ai/catsco-artifacts/internal/gitrepo"
 	"github.com/buildsense-ai/catsco-artifacts/internal/release"
 	"github.com/buildsense-ai/catsco-artifacts/internal/server"
 	"github.com/buildsense-ai/catsco-artifacts/internal/store"
@@ -26,8 +27,9 @@ func main() {
 		scheme   = flag.String("scheme", envOrDefault("ARTIFACT_SCHEME", "http"), "public URL scheme (http or https)")
 		dataDir  = flag.String("data-dir", envOrDefault("ARTIFACT_DATA_DIR", "./data"), "data directory for SQLite DB and immutable Releases")
 		dbPath   = flag.String("db-path", envOrDefault("ARTIFACT_DB_PATH", ""), "SQLite database path (default: <data-dir>/catsco-artifacts.db)")
-		authMode = flag.String("auth-mode", envOrDefault("ARTIFACT_AUTH_MODE", "dev"), "auth adapter mode: dev or http")
-		authURL  = flag.String("auth-url", envOrDefault("ARTIFACT_AUTH_URL", ""), "upstream auth verify URL when auth-mode=http")
+		authMode      = flag.String("auth-mode", envOrDefault("ARTIFACT_AUTH_MODE", "dev"), "auth adapter mode: dev or http")
+		authURL       = flag.String("auth-url", envOrDefault("ARTIFACT_AUTH_URL", ""), "upstream auth verify URL when auth-mode=http")
+		publicBaseURL = flag.String("public-base-url", envOrDefault("ARTIFACT_PUBLIC_BASE_URL", ""), "optional public base URL for control-plane and Git Smart HTTP URLs")
 	)
 	flag.Parse()
 
@@ -59,17 +61,22 @@ func main() {
 		log.Fatalf("unsupported --auth-mode %q (expected dev or http)", *authMode)
 	}
 
+	gitMgr := gitrepo.NewManager(*dataDir)
+
 	pipeline := release.NewPipeline(release.Config{
-		Store:   st,
-		DataDir: *dataDir,
+		Store:     st,
+		DataDir:   *dataDir,
+		Committer: gitMgr,
 	})
 
 	handler := server.New(server.Config{
-		Store:    st,
-		Auth:     verifier,
-		Pipeline: pipeline,
-		Domain:   *domain,
-		Scheme:   *scheme,
+		Store:         st,
+		Auth:          verifier,
+		Pipeline:      pipeline,
+		Git:           gitMgr,
+		Domain:        *domain,
+		Scheme:        *scheme,
+		PublicBaseURL: *publicBaseURL,
 	})
 
 	httpSrv := &http.Server{
