@@ -211,6 +211,17 @@ func (p *Pipeline) DeployCommit(ctx context.Context, artifactID, commitSHA strin
 	return p.runRelease(ctx, art, commitSHA, false, extractFn)
 }
 
+// DeploySource populates a Release directory via populateFn (for example from a
+// starter template), validates/builds it, commits the source into bare Git when
+// configured, and promotes the new immutable Release to live traffic.
+func (p *Pipeline) DeploySource(ctx context.Context, artifactID string, populateFn func(destDir string) error) (contract.Artifact, contract.Release, error) {
+	art, err := p.store.GetArtifactByID(ctx, artifactID)
+	if err != nil {
+		return contract.Artifact{}, contract.Release{}, err
+	}
+	return p.runRelease(ctx, art, "", true, populateFn)
+}
+
 func (p *Pipeline) runRelease(
 	ctx context.Context,
 	art contract.Artifact,

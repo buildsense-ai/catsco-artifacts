@@ -300,6 +300,26 @@ func TestCLICreateAndList(t *testing.T) {
 	if res.ExitCode == 0 {
 		t.Fatalf("expected non-zero exit code for unauthenticated create, got 0 (stdout=%s)", res.Stdout)
 	}
+
+	// 6. Create from starter template (`--template static`) immediately scaffolds and serves live HTML.
+	tplRes := env.runCLI(map[string]string{
+		"ARTIFACT_SERVER_URL": env.srv.URL,
+		"ARTIFACT_TOKEN":      "alice-token",
+	}, "create", "starter-html", "--title", "Starter HTML", "--visibility", "public", "--template", "static", "--json")
+	if tplRes.ExitCode != 0 {
+		t.Fatalf("create --template static failed (exit=%d): stderr=%s stdout=%s", tplRes.ExitCode, tplRes.Stderr, tplRes.Stdout)
+	}
+	var tplArt contract.Artifact
+	if err := json.Unmarshal([]byte(tplRes.Stdout), &tplArt); err != nil {
+		t.Fatalf("decode create --template json: %v\nstdout=%s", err, tplRes.Stdout)
+	}
+	if tplArt.Mode != contract.HostingModeStatic || tplArt.LiveReleaseID == "" {
+		t.Fatalf("expected live static Artifact from --template static, got %+v", tplArt)
+	}
+	status, body := env.fetchSubdomain(tplArt.Slug, "/", "")
+	if status != http.StatusOK || !strings.Contains(strings.ToLower(body), "<!doctype html>") {
+		t.Fatalf("expected live static template HTML on subdomain, got %d %q", status, body)
+	}
 }
 
 func writeFiles(t *testing.T, root string, files map[string]string) {

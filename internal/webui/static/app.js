@@ -863,12 +863,17 @@
       e.preventDefault();
       const fd = new FormData(els.createForm);
       try {
-        const created = await api("POST", "/v1/apps", {
+        const payload = {
           slug: String(fd.get("slug") || "").trim(),
           title: String(fd.get("title") || "").trim(),
           description: String(fd.get("description") || "").trim(),
           visibility: String(fd.get("visibility") || "private"),
-        });
+        };
+        const template = String(fd.get("template") || "").trim();
+        if (template) {
+          payload.template = template;
+        }
+        const created = await api("POST", "/v1/apps", payload);
         els.createForm.reset();
         state.selectedArtifactId = created.id;
         showToast(`Created Artifact ${created.slug} (${created.id}).`);

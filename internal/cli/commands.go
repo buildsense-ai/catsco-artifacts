@@ -22,11 +22,13 @@ func runCreate(ctx context.Context, args []string, opts *globalOptions, ioCfg IO
 		title       string
 		description string
 		visibility  string
+		template    string
 	)
 	fs.StringVar(&slug, "slug", "", "unique Artifact subdomain slug")
 	fs.StringVar(&title, "title", "", "Artifact display title")
 	fs.StringVar(&description, "description", "", "Artifact description")
 	fs.StringVar(&visibility, "visibility", string(contract.VisibilityPrivate), "visibility: private, friends, or public")
+	fs.StringVar(&template, "template", "", "optional starter template: static, node, or python")
 
 	pos, err := parseInterspersedFlags(fs, args, ioCfg.Out)
 	if err != nil {
@@ -54,6 +56,7 @@ func runCreate(ctx context.Context, args []string, opts *globalOptions, ioCfg IO
 		Title:       strings.TrimSpace(title),
 		Description: strings.TrimSpace(description),
 		Visibility:  vis,
+		Template:    strings.TrimSpace(template),
 	})
 	if err != nil {
 		return err

@@ -176,6 +176,7 @@ type CreateArtifactRequest struct {
 	Title       string     `json:"title"`
 	Description string     `json:"description,omitempty"`
 	Visibility  Visibility `json:"visibility,omitempty"`
+	Template    string     `json:"template,omitempty"`
 }
 
 // UpdateArtifactRequest is the payload for PATCH /v1/apps/{id}.

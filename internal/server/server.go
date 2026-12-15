@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
 	"strings"
 
 	"github.com/buildsense-ai/catsco-artifacts/internal/auth"
@@ -21,6 +22,7 @@ import (
 	"github.com/buildsense-ai/catsco-artifacts/internal/runtime"
 	"github.com/buildsense-ai/catsco-artifacts/internal/store"
 	"github.com/buildsense-ai/catsco-artifacts/pkg/contract"
+	"github.com/buildsense-ai/catsco-artifacts/templates"
 	"github.com/google/uuid"
 )
 
@@ -172,6 +174,12 @@ func (s *Server) handleCreateArtifact(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	tpl := templates.Normalize(req.Template)
+	if tpl != "" && !templates.IsValid(tpl) {
+		writeError(w, http.StatusBadRequest, "invalid_template", fmt.Sprintf("invalid template %q: must be one of %s", req.Template, strings.Join(templates.Names(), ", ")))
+		return
+	}
+
 	art, err := s.cfg.Store.CreateArtifact(r.Context(), contract.Artifact{
 		ID:          "art_" + uuid.NewString(),
 		Slug:        req.Slug,
@@ -197,7 +205,53 @@ func (s *Server) handleCreateArtifact(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if tpl != "" {
+		art, err = s.scaffoldInitialTemplate(r.Context(), art, tpl)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "template_scaffold_failed", err.Error())
+			return
+		}
+	}
+
 	writeJSON(w, http.StatusCreated, s.decorateArtifact(r, art))
+}
+
+func (s *Server) scaffoldInitialTemplate(ctx context.Context, art contract.Artifact, tpl string) (contract.Artifact, error) {
+	if s.cfg.Pipeline != nil && (!templates.IsDynamic(tpl) || s.cfg.Driver != nil) {
+		deployedArt, _, err := s.cfg.Pipeline.DeploySource(ctx, art.ID, func(destDir string) error {
+			return templates.Materialize(tpl, destDir)
+		})
+		if err == nil {
+			return deployedArt, nil
+		}
+		// If a dynamic template fails runtime boot, still leave the scaffolded
+		// source committed in bare Git when possible so the owner can inspect
+		// logs and iterate immediately.
+		if s.cfg.Git != nil {
+			_ = s.commitTemplateToGit(ctx, art.ID, tpl)
+		}
+		return art, err
+	}
+
+	if s.cfg.Git != nil {
+		if err := s.commitTemplateToGit(ctx, art.ID, tpl); err != nil {
+			return art, err
+		}
+	}
+	return art, nil
+}
+
+func (s *Server) commitTemplateToGit(ctx context.Context, artifactID, tpl string) error {
+	tmpDir, err := os.MkdirTemp("", "catsco-tpl-*")
+	if err != nil {
+		return fmt.Errorf("create temp template dir: %w", err)
+	}
+	defer os.RemoveAll(tmpDir)
+	if err := templates.Materialize(tpl, tmpDir); err != nil {
+		return err
+	}
+	_, err = s.cfg.Git.CommitReleaseDir(ctx, artifactID, tmpDir, fmt.Sprintf("scaffold %s template", tpl))
+	return err
 }
 
 func (s *Server) handleListArtifacts(w http.ResponseWriter, r *http.Request) {
