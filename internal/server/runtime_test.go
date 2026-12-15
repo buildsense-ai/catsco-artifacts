@@ -117,12 +117,15 @@ func newEchoDynamicProc(spec runtime.StartSpec, attempt int) *httpTestProc {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"version":     versionTag,
-			"release_id":  spec.ReleaseID,
-			"attempt":     attempt,
-			"user_id":     r.Header.Get(contract.HeaderUserID),
-			"artifact_id": r.Header.Get(contract.HeaderArtifactID),
-			"forged":      r.Header.Get("X-Catsco-Evil"),
+			"version":       versionTag,
+			"release_id":    spec.ReleaseID,
+			"attempt":       attempt,
+			"user_id":       r.Header.Get(contract.HeaderUserID),
+			"artifact_id":   r.Header.Get(contract.HeaderArtifactID),
+			"artifact_slug": r.Header.Get(contract.HeaderArtifactSlug),
+			"forged":        r.Header.Get("X-Catsco-Evil"),
+			"authorization": r.Header.Get("Authorization"),
+			"cookie":        r.Header.Get("Cookie"),
 		})
 	}))
 	return p
@@ -396,5 +399,55 @@ func TestDynamicRuntimeLifecycleThroughHTTPSeam(t *testing.T) {
 	}
 	if _, ok := sup.Status(art.ID, v2.Release.ID); ok {
 		t.Fatalf("expected runtime instance to be removed on Artifact deletion")
+	}
+}
+
+func TestDynamicSubdomainStripsAuthorizationAndCookieHeaders(t *testing.T) {
+	backend := newHTTPTestBackend()
+	sup := runtime.NewSupervisor(backend, runtime.SupervisorConfig{
+		HealthcheckTimeout:  500 * time.Millisecond,
+		HealthcheckInterval: 15 * time.Millisecond,
+		MonitorInterval:     50 * time.Millisecond,
+	})
+	t.Cleanup(func() { _ = sup.Close() })
+
+	h := newTestHarness(t, sup)
+	art := h.createArtifact("alice-token", contract.CreateArtifactRequest{
+		Slug:       "cred-strip-app",
+		Title:      "Credential Strip App",
+		Visibility: contract.VisibilityPublic,
+	})
+
+	archive := makeTarGz(t, map[string]string{
+		"artifact.json": `{"title":"Credential Strip App","start":"node server.js","healthcheck":"/health"}`,
+		"version.txt":   "v1",
+	})
+	depResp := h.deployRaw(art.ID, "alice-token", "application/gzip", archive)
+	if depResp.StatusCode != http.StatusCreated {
+		t.Fatalf("deploy: status %d: %s", depResp.StatusCode, readBody(t, depResp))
+	}
+	depResp.Body.Close()
+
+	// Send both Authorization and Cookie credentials alongside forged X-Catsco-* headers.
+	subResp := h.doSubdomain(http.MethodGet, "cred-strip-app", "/whoami", "bob-token", map[string]string{
+		"Cookie":           "catsco_session=bob-token; other_secret=abc",
+		"X-Catsco-User-Id": "forged-admin",
+		"X-Catsco-Evil":    "spoofed",
+	})
+	if subResp.StatusCode != http.StatusOK {
+		t.Fatalf("subdomain GET: status %d: %s", subResp.StatusCode, readBody(t, subResp))
+	}
+	payload := decodeJSON[map[string]any](t, subResp)
+	if payload["user_id"] != "user-bob" || payload["artifact_id"] != art.ID || payload["artifact_slug"] != art.Slug {
+		t.Fatalf("expected trusted X-Catsco-* headers, got %+v", payload)
+	}
+	if payload["forged"] != "" {
+		t.Fatalf("expected forged X-Catsco-* header stripped, got %q", payload["forged"])
+	}
+	if payload["authorization"] != "" {
+		t.Fatalf("untrusted dynamic container received raw Authorization header: %q", payload["authorization"])
+	}
+	if payload["cookie"] != "" {
+		t.Fatalf("untrusted dynamic container received raw Cookie header: %q", payload["cookie"])
 	}
 }

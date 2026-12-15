@@ -53,6 +53,7 @@ type Config struct {
 	Driver             runtime.Driver
 	Committer          SourceCommitter
 	MaxArchiveBytes    int64
+	DataQuotaBytes     int64
 	PlatformAPIURL     string
 	PlatformURLBuilder func(artifactID string) (apiURL, token string)
 }
@@ -65,6 +66,7 @@ type Pipeline struct {
 	driver             runtime.Driver
 	committer          SourceCommitter
 	maxArchiveBytes    int64
+	dataQuotaBytes     int64
 	platformAPIURL     string
 	platformURLBuilder func(artifactID string) (apiURL, token string)
 }
@@ -75,12 +77,17 @@ func NewPipeline(cfg Config) *Pipeline {
 	if maxBytes <= 0 {
 		maxBytes = 64 << 20 // 64 MiB default
 	}
+	dataQuota := cfg.DataQuotaBytes
+	if dataQuota <= 0 {
+		dataQuota = 1 << 30 // 1 GiB default
+	}
 	return &Pipeline{
 		store:              cfg.Store,
 		dataDir:            cfg.DataDir,
 		driver:             cfg.Driver,
 		committer:          cfg.Committer,
 		maxArchiveBytes:    maxBytes,
+		dataQuotaBytes:     dataQuota,
 		platformAPIURL:     strings.TrimSpace(cfg.PlatformAPIURL),
 		platformURLBuilder: cfg.PlatformURLBuilder,
 	}
@@ -208,8 +215,16 @@ func (p *Pipeline) runRelease(
 		}
 
 		dataDir := filepath.Join(p.dataDir, "volumes", art.ID)
-		if err := os.MkdirAll(dataDir, 0o755); err != nil {
-			return contract.Artifact{}, rel, fmt.Errorf("prepare persistent data dir: %w", err)
+		if err := p.ensureDataDirWithinQuota(dataDir); err != nil {
+			rel.Status = contract.ReleaseStatusFailed
+			rel.ErrorMessage = err.Error()
+			rel.BuildLog = appendLog(rel.BuildLog, "data quota check failed: "+err.Error())
+			_ = p.store.UpdateRelease(ctx, rel)
+			return contract.Artifact{}, rel, &RuntimeError{
+				Message:   err.Error(),
+				ReleaseID: rel.ID,
+				BuildLog:  rel.BuildLog,
+			}
 		}
 
 		platformURL, platformToken := p.resolvePlatformAuth(art.ID)
@@ -401,4 +416,41 @@ func appendLog(existing, line string) string {
 		return line
 	}
 	return existing + "\n" + line
+}
+
+func (p *Pipeline) ensureDataDirWithinQuota(dataDir string) error {
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		return fmt.Errorf("prepare persistent data dir: %w", err)
+	}
+	if p.dataQuotaBytes <= 0 {
+		return nil
+	}
+	var total int64
+	err := filepath.WalkDir(dataDir, func(_ string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			if errors.Is(walkErr, os.ErrNotExist) {
+				return nil
+			}
+			return walkErr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		total += info.Size()
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("measure persistent data dir: %w", err)
+	}
+	if total > p.dataQuotaBytes {
+		return fmt.Errorf("persistent /data quota exceeded (%d > %d bytes)", total, p.dataQuotaBytes)
+	}
+	return nil
 }

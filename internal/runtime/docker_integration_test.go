@@ -181,7 +181,7 @@ func TestDockerDriverRealContainers(t *testing.T) {
 
 	driver := runtime.NewDockerDriver(
 		runtime.DockerConfig{
-			PlatformAPIURL: platformAPI.URL + "/v1/platform",
+			PlatformAPIURL: platformAPI.URL + "/v1/platform/art-py-1/devsig",
 		},
 		runtime.SupervisorConfig{
 			HealthcheckTimeout:  30 * time.Second,
@@ -379,8 +379,8 @@ func TestDockerDriverRealContainers(t *testing.T) {
 		_ = json.NewDecoder(envResp.Body).Decode(&pyEnv)
 		envResp.Body.Close()
 
-		// 1. Egress: PLATFORM_API_URL must succeed.
-		fetchPlatform, err := http.Get(inst.Endpoint + "/fetch?url=" + url.QueryEscape(pyEnv["platform_api_url"]+"/ping"))
+		// 1. Egress: PLATFORM_API_URL callback must succeed.
+		fetchPlatform, err := http.Get(inst.Endpoint + "/fetch?url=" + url.QueryEscape(pyEnv["platform_api_url"]+"/sessions/inject"))
 		if err != nil {
 			t.Fatalf("fetch platform API: %v", err)
 		}

@@ -1,7 +1,8 @@
-package runtime
+package runtime_test
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"io"
 	"net"
@@ -11,8 +12,10 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 
+	"github.com/buildsense-ai/catsco-artifacts/internal/runtime"
 	"github.com/buildsense-ai/catsco-artifacts/pkg/contract"
 )
 
@@ -22,7 +25,7 @@ func TestGenerateDockerfile(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, "package.json"), []byte(`{"name":"demo","version":"1.0.0"}`), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		df, err := GenerateDockerfile(dir, contract.Manifest{
+		df, err := runtime.GenerateDockerfile(dir, contract.Manifest{
 			Start: "node server.js",
 		})
 		if err != nil {
@@ -44,7 +47,7 @@ func TestGenerateDockerfile(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, "package.json"), []byte(`{"name":"demo","dependencies":{"express":"^4.19.0"}}`), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		df, err := GenerateDockerfile(dir, contract.Manifest{
+		df, err := runtime.GenerateDockerfile(dir, contract.Manifest{
 			Runtime: "node",
 			Start:   "node index.js",
 			Port:    3000,
@@ -65,7 +68,7 @@ func TestGenerateDockerfile(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, "requirements.txt"), []byte("# deps\nflask==3.0.0\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		df, err := GenerateDockerfile(dir, contract.Manifest{
+		df, err := runtime.GenerateDockerfile(dir, contract.Manifest{
 			Start: "python3 app.py",
 			Build: "python3 -m compileall .",
 		})
@@ -89,7 +92,7 @@ func TestGenerateDockerfile(t *testing.T) {
 		if err := os.WriteFile(userDF, []byte("FROM alpine:3.20\nCMD [\"echo\",\"ok\"]\n"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		gotPath, cleanup, err := ResolveDockerfile(dir, contract.Manifest{Start: "echo ok"})
+		gotPath, cleanup, err := runtime.ResolveDockerfile(dir, contract.Manifest{Start: "echo ok"})
 		if err != nil {
 			t.Fatalf("ResolveDockerfile: %v", err)
 		}
@@ -100,107 +103,10 @@ func TestGenerateDockerfile(t *testing.T) {
 	})
 }
 
-func TestDockerBuildRunArgsIncludesCapsEnvAndDataMount(t *testing.T) {
-	b := NewDockerBackend(DockerConfig{
-		CPUs:           "0.5",
-		MemoryLimit:    "512m",
-		TmpfsSize:      "128m",
-		PidsLimit:      128,
-		PlatformAPIURL: "http://127.0.0.1:8080/v1/platform",
-	})
-	dataDir := t.TempDir()
-	args, err := b.buildRunArgs(
-		"catsco-art-demo-rel1",
-		"catsco-internal-test",
-		"catsco-release:rel1",
-		StartSpec{
-			ArtifactID: "art_123",
-			Slug:       "demo",
-			ReleaseID:  "rel_1",
-			DataDir:    dataDir,
-			Manifest:   contract.Manifest{Start: "node app.js", Port: 8080},
-		},
-	)
-	if err != nil {
-		t.Fatalf("buildRunArgs: %v", err)
-	}
-
-	absData, _ := filepath.Abs(dataDir)
-	requiredPairs := [][2]string{
-		{"--network", "catsco-internal-test"},
-		{"--cpus", "0.5"},
-		{"--memory", "512m"},
-		{"--memory-swap", "512m"},
-		{"--pids-limit", "128"},
-		{"--tmpfs", "/tmp:rw,noexec,nosuid,size=128m"},
-		{"--cap-drop", "ALL"},
-		{"--security-opt", "no-new-privileges:true"},
-		{"-v", absData + ":/data:rw"},
-		{"-e", "PORT=8080"},
-		{"-e", "DATA_DIR=/data"},
-		{"-e", "APP_ID=art_123"},
-		{"-e", "PLATFORM_API_URL=http://catsco-gateway:3129/v1/platform"},
-		{"-e", "HTTP_PROXY=http://catsco-gateway:3128"},
-		{"-e", "HTTPS_PROXY=http://catsco-gateway:3128"},
-	}
-
-	for _, pair := range requiredPairs {
-		found := false
-		for i := 0; i < len(args)-1; i++ {
-			if args[i] == pair[0] && args[i+1] == pair[1] {
-				found = true
-				break
-			}
-		}
-		if !found {
-			t.Fatalf("expected docker run args to contain %q %q; got args: %v", pair[0], pair[1], args)
-		}
-	}
-	if !slices.Contains(args, "catsco-release:rel1") {
-		t.Fatalf("expected image tag in args: %v", args)
-	}
-}
-
-func TestDockerBuildRunArgsHonorsPerArtifactPlatformURLAndToken(t *testing.T) {
-	b := NewDockerBackend(DockerConfig{
-		PlatformAPIURL: "http://127.0.0.1:8080",
-	})
-	dataDir := t.TempDir()
-	args, err := b.buildRunArgs(
-		"catsco-art-demo-rel2",
-		"catsco-internal-test",
-		"catsco-release:rel2",
-		StartSpec{
-			ArtifactID:       "art_123",
-			Slug:             "demo",
-			ReleaseID:        "rel_2",
-			DataDir:          dataDir,
-			Manifest:         contract.Manifest{Start: "node app.js", Port: 8080},
-			PlatformAPIURL:   "http://127.0.0.1:8080/v1/platform/art_123/deadbeef",
-			PlatformAPIToken: "art_123.deadbeef",
-		},
-	)
-	if err != nil {
-		t.Fatalf("buildRunArgs: %v", err)
-	}
-	if !slices.Contains(args, "PLATFORM_API_URL=http://catsco-gateway:3129/v1/platform/art_123/deadbeef") {
-		t.Fatalf("expected per-artifact PLATFORM_API_URL in args: %v", args)
-	}
-	if !slices.Contains(args, "PLATFORM_API_TOKEN=art_123.deadbeef") {
-		t.Fatalf("expected PLATFORM_API_TOKEN in args: %v", args)
-	}
-}
-
-func TestLocalForwarderTunnelsHTTPThroughConnectGateway(t *testing.T) {
-	// Simulated Artifact HTTP server sitting behind the gateway.
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write([]byte("tunneled:" + r.URL.Path))
-	}))
-	t.Cleanup(upstream.Close)
-	upstreamAddr := strings.TrimPrefix(upstream.URL, "http://")
-
-	// Simulated gateway CONNECT listener matching gatewayScript behavior.
+// startMockConnectGateway spins up a local TCP listener implementing the same
+// HTTP CONNECT protocol used by DockerBackend's shared gateway container.
+func startMockConnectGateway(t *testing.T, upstreamAddr string) string {
+	t.Helper()
 	gwLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen mock gateway: %v", err)
@@ -226,7 +132,7 @@ func TestLocalForwarderTunnelsHTTPThroughConnectGateway(t *testing.T) {
 						break
 					}
 				}
-				if !strings.HasPrefix(line, "CONNECT catsco-art-demo:8080 ") {
+				if !strings.HasPrefix(line, "CONNECT catsco-art-") {
 					_, _ = client.Write([]byte("HTTP/1.1 403 Forbidden\r\n\r\n"))
 					return
 				}
@@ -248,22 +154,164 @@ func TestLocalForwarderTunnelsHTTPThroughConnectGateway(t *testing.T) {
 		}
 	}()
 
-	b := NewDockerBackend(DockerConfig{})
-	b.gatewayAddr = gwLn.Addr().String()
+	return gwLn.Addr().String()
+}
 
-	ln, endpoint, err := b.startLocalForwarder("catsco-art-demo", 8080)
-	if err != nil {
-		t.Fatalf("startLocalForwarder: %v", err)
+func TestDockerBackendLaunchAppliesIsolationCapsAndTunnelsThroughGateway(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("tunneled:" + r.URL.Path))
+	}))
+	t.Cleanup(upstream.Close)
+	upstreamAddr := strings.TrimPrefix(upstream.URL, "http://")
+	gwAddr := startMockConnectGateway(t, upstreamAddr)
+
+	var (
+		mu       sync.Mutex
+		commands [][]string
+	)
+	fakeDocker := func(_ context.Context, _ string, args ...string) (string, error) {
+		cp := append([]string(nil), args...)
+		mu.Lock()
+		commands = append(commands, cp)
+		mu.Unlock()
+		if len(args) >= 1 && args[0] == "port" {
+			return gwAddr + "\n", nil
+		}
+		return "ok\n", nil
 	}
-	t.Cleanup(func() { _ = ln.Close() })
 
-	resp, err := http.Get(fmt.Sprintf("%s/hello-world", endpoint))
+	b := runtime.NewDockerBackend(runtime.DockerConfig{
+		CPUs:           "0.5",
+		MemoryLimit:    "512m",
+		TmpfsSize:      "128m",
+		PidsLimit:      128,
+		StorageOptSize: "512m",
+		PlatformAPIURL: "http://127.0.0.1:8080",
+		RunCommand:     fakeDocker,
+	})
+	t.Cleanup(func() { _ = b.Close() })
+
+	dataDir := t.TempDir()
+	handle, err := b.Launch(context.Background(), runtime.StartSpec{
+		ArtifactID:       "art_123",
+		Slug:             "demo",
+		ReleaseID:        "rel_2",
+		DataDir:          dataDir,
+		Manifest:         contract.Manifest{Start: "node app.js", Port: 8080},
+		PlatformAPIURL:   "http://127.0.0.1:8080/v1/platform/art_123/deadbeef",
+		PlatformAPIToken: "art_123.deadbeef",
+	}, runtime.BuildResult{ImageID: "catsco-release:rel-2"})
 	if err != nil {
-		t.Fatalf("GET via local forwarder: %v", err)
+		t.Fatalf("Launch: %v", err)
+	}
+
+	// Verify HTTP request flows through the real local forwarder -> CONNECT gateway -> upstream.
+	resp, err := http.Get(fmt.Sprintf("%s/hello-world", handle.Endpoint))
+	if err != nil {
+		t.Fatalf("GET via launched handle endpoint: %v", err)
 	}
 	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK || string(body) != "tunneled:/hello-world" {
 		t.Fatalf("expected 200 tunneled:/hello-world, got %d %q", resp.StatusCode, string(body))
 	}
+
+	mu.Lock()
+	recorded := append([][]string(nil), commands...)
+	mu.Unlock()
+
+	// 1. Network creation must isolate containers with --internal AND enable_icc=false.
+	var netCreateArgs []string
+	var artRunArgs []string
+	for _, cmd := range recorded {
+		if len(cmd) >= 2 && cmd[0] == "network" && cmd[1] == "create" {
+			netCreateArgs = cmd
+		}
+		if len(cmd) >= 2 && cmd[0] == "run" && slices.Contains(cmd, "catsco-release:rel-2") {
+			artRunArgs = cmd
+		}
+	}
+	if len(netCreateArgs) == 0 {
+		t.Fatalf("expected docker network create command, got %v", recorded)
+	}
+	if !slices.Contains(netCreateArgs, "--internal") {
+		t.Fatalf("expected --internal on docker network create, got %v", netCreateArgs)
+	}
+	assertFlagPair(t, netCreateArgs, "-o", "com.docker.network.bridge.enable_icc=false")
+
+	// 2. Artifact container run args must enforce read-only rootfs, CPU/mem/PID/tmpfs/storage caps,
+	//    persistent /data bind mount, and per-Artifact PLATFORM_API_URL + token.
+	if len(artRunArgs) == 0 {
+		t.Fatalf("expected docker run command for artifact container, got %v", recorded)
+	}
+	if !slices.Contains(artRunArgs, "--read-only") {
+		t.Fatalf("expected --read-only rootfs cap in docker run args: %v", artRunArgs)
+	}
+	absData, _ := filepath.Abs(dataDir)
+	for _, pair := range [][2]string{
+		{"--cpus", "0.5"},
+		{"--memory", "512m"},
+		{"--memory-swap", "512m"},
+		{"--pids-limit", "128"},
+		{"--tmpfs", "/tmp:rw,noexec,nosuid,size=128m"},
+		{"--storage-opt", "size=512m"},
+		{"--cap-drop", "ALL"},
+		{"--security-opt", "no-new-privileges:true"},
+		{"-v", absData + ":/data:rw"},
+		{"-e", "PORT=8080"},
+		{"-e", "DATA_DIR=/data"},
+		{"-e", "APP_ID=art_123"},
+		{"-e", "PLATFORM_API_URL=http://catsco-gateway:3129/v1/platform/art_123/deadbeef"},
+		{"-e", "PLATFORM_API_TOKEN=art_123.deadbeef"},
+		{"-e", "HTTP_PROXY=http://catsco-gateway:3128"},
+		{"-e", "HTTPS_PROXY=http://catsco-gateway:3128"},
+	} {
+		assertFlagPair(t, artRunArgs, pair[0], pair[1])
+	}
+}
+
+func TestDockerBackendEnforcesDataQuotaBytes(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(upstream.Close)
+	gwAddr := startMockConnectGateway(t, strings.TrimPrefix(upstream.URL, "http://"))
+
+	b := runtime.NewDockerBackend(runtime.DockerConfig{
+		DataQuotaBytes: 64,
+		RunCommand: func(_ context.Context, _ string, args ...string) (string, error) {
+			if len(args) >= 1 && args[0] == "port" {
+				return gwAddr + "\n", nil
+			}
+			return "ok\n", nil
+		},
+	})
+	t.Cleanup(func() { _ = b.Close() })
+
+	dataDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dataDir, "big.bin"), make([]byte, 128), 0o644); err != nil {
+		t.Fatalf("write oversized data file: %v", err)
+	}
+
+	_, err := b.Launch(context.Background(), runtime.StartSpec{
+		ArtifactID: "art_quota",
+		Slug:       "quota-demo",
+		ReleaseID:  "rel_1",
+		DataDir:    dataDir,
+		Manifest:   contract.Manifest{Start: "node app.js", Port: 8080},
+	}, runtime.BuildResult{ImageID: "catsco-release:rel-1"})
+	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "quota") {
+		t.Fatalf("expected data quota error when /data exceeds DataQuotaBytes, got %v", err)
+	}
+}
+
+func assertFlagPair(t *testing.T, args []string, flag, value string) {
+	t.Helper()
+	for i := 0; i < len(args)-1; i++ {
+		if args[i] == flag && args[i+1] == value {
+			return
+		}
+	}
+	t.Fatalf("expected args to contain %q %q; got %v", flag, value, args)
 }

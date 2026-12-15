@@ -701,6 +701,9 @@ func (s *Server) proxyDynamicRelease(w http.ResponseWriter, r *http.Request, art
 			pr.SetURL(target)
 			pr.SetXForwarded()
 			stripCatscoHeaders(pr.Out.Header)
+			// Never forward raw Visitor credentials to untrusted Artifact containers.
+			pr.Out.Header.Del("Authorization")
+			pr.Out.Header.Del("Cookie")
 			stampCatscoHeaders(pr.Out.Header, art, ident)
 		},
 		ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, _ error) {

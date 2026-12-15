@@ -26,6 +26,7 @@ const (
 	defaultDockerMemoryLimit = "512m"
 	defaultDockerTmpfsSize   = "128m"
 	defaultDockerPidsLimit   = 128
+	defaultDataQuotaBytes    = int64(1 << 30) // 1 GiB persistent /data quota
 	defaultDockerBuildTime   = 5 * time.Minute
 	gatewayAlias             = "catsco-gateway"
 	gatewayEgressPort        = 3128
@@ -161,8 +162,12 @@ type DockerConfig struct {
 	TmpfsSize      string
 	PidsLimit      int
 	StorageOptSize string // optional e.g. "512m" when backed by xfs+pquota
+	DataQuotaBytes int64  // persistent /data directory quota in bytes (default 1 GiB)
 	PlatformAPIURL string
 	BuildTimeout   time.Duration
+
+	// RunCommand optionally overrides executing the docker CLI (primarily for tests).
+	RunCommand func(ctx context.Context, name string, args ...string) (string, error)
 }
 
 // DockerBackend implements Backend against a local Docker daemon using
@@ -207,6 +212,9 @@ func NewDockerBackend(cfg DockerConfig) *DockerBackend {
 	}
 	if cfg.PidsLimit <= 0 {
 		cfg.PidsLimit = defaultDockerPidsLimit
+	}
+	if cfg.DataQuotaBytes <= 0 {
+		cfg.DataQuotaBytes = defaultDataQuotaBytes
 	}
 	if cfg.BuildTimeout <= 0 {
 		cfg.BuildTimeout = defaultDockerBuildTime
@@ -472,7 +480,7 @@ func (d *DockerBackend) ensureNetworkAndGateway(ctx context.Context, specPlatfor
 		_ = proxy.Close()
 	}
 
-	if out, err := d.runDocker(ctx, "network", "create", "--internal", d.internalNet); err != nil {
+	if out, err := d.runDocker(ctx, "network", "create", "--internal", "-o", "com.docker.network.bridge.enable_icc=false", d.internalNet); err != nil {
 		cleanupOnErr()
 		return fmt.Errorf("create isolated docker network %s: %w (%s)", d.internalNet, err, strings.TrimSpace(out))
 	}
@@ -556,6 +564,15 @@ func (d *DockerBackend) buildRunArgs(containerName, internalNet, imageID string,
 	if err := os.MkdirAll(absDataDir, 0o755); err != nil {
 		return nil, fmt.Errorf("ensure data dir %s: %w", absDataDir, err)
 	}
+	if d.cfg.DataQuotaBytes > 0 {
+		used, err := directorySizeBytes(absDataDir)
+		if err != nil {
+			return nil, fmt.Errorf("measure data dir %s: %w", absDataDir, err)
+		}
+		if used > d.cfg.DataQuotaBytes {
+			return nil, fmt.Errorf("persistent /data quota exceeded (%d > %d bytes)", used, d.cfg.DataQuotaBytes)
+		}
+	}
 
 	platformPath := d.platformPath
 	if strings.TrimSpace(spec.PlatformAPIURL) != "" {
@@ -572,6 +589,7 @@ func (d *DockerBackend) buildRunArgs(containerName, internalNet, imageID string,
 		"run", "-d",
 		"--name", containerName,
 		"--network", internalNet,
+		"--read-only",
 		"--cpus", d.cfg.CPUs,
 		"--memory", d.cfg.MemoryLimit,
 		"--memory-swap", d.cfg.MemoryLimit,
@@ -597,6 +615,7 @@ func (d *DockerBackend) buildRunArgs(containerName, internalNet, imageID string,
 		"-e", fmt.Sprintf("NO_PROXY=localhost,127.0.0.1,%s", gatewayAlias),
 		"-e", fmt.Sprintf("no_proxy=localhost,127.0.0.1,%s", gatewayAlias),
 		"-e", "NODE_USE_ENV_PROXY=1",
+		"-e", "PYTHONDONTWRITEBYTECODE=1",
 	}
 
 	if tok := strings.TrimSpace(spec.PlatformAPIToken); tok != "" {
@@ -670,23 +689,7 @@ func tunnelViaGateway(clientConn net.Conn, gatewayAddr, target string) {
 		gwReader = io.MultiReader(br, gwConn)
 	}
 
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		_, _ = io.Copy(gwConn, clientConn)
-		if tc, ok := gwConn.(*net.TCPConn); ok {
-			_ = tc.CloseWrite()
-		}
-	}()
-	go func() {
-		defer wg.Done()
-		_, _ = io.Copy(clientConn, gwReader)
-		if tc, ok := clientConn.(*net.TCPConn); ok {
-			_ = tc.CloseWrite()
-		}
-	}()
-	wg.Wait()
+	relayBidirectional(gwConn, gwReader, clientConn, clientConn)
 }
 
 func (d *DockerBackend) closeForwarder(containerName string) {
@@ -702,12 +705,40 @@ func (d *DockerBackend) closeForwarder(containerName string) {
 }
 
 func (d *DockerBackend) runDocker(ctx context.Context, args ...string) (string, error) {
+	if d.cfg.RunCommand != nil {
+		return d.cfg.RunCommand(ctx, d.cfg.DockerBin, args...)
+	}
 	cmd := exec.CommandContext(ctx, d.cfg.DockerBin, args...)
 	var out bytes.Buffer
 	cmd.Stdout = &out
 	cmd.Stderr = &out
 	err := cmd.Run()
 	return out.String(), err
+}
+
+func directorySizeBytes(root string) (int64, error) {
+	var total int64
+	err := filepath.WalkDir(root, func(_ string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			if errors.Is(walkErr, os.ErrNotExist) {
+				return nil
+			}
+			return walkErr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		total += info.Size()
+		return nil
+	})
+	return total, err
 }
 
 var nonDockerTokenRe = regexp.MustCompile(`[^a-z0-9-]+`)
