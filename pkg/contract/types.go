@@ -237,6 +237,17 @@ type ListReleasesResponse struct {
 	Releases []Release `json:"releases"`
 }
 
+// LogsResponse is the payload for GET /v1/apps/{id}/logs.
+type LogsResponse struct {
+	ArtifactID    string        `json:"artifact_id"`
+	ReleaseID     string        `json:"release_id,omitempty"`
+	ReleaseStatus ReleaseStatus `json:"release_status,omitempty"`
+	RuntimeStatus string        `json:"runtime_status,omitempty"`
+	BuildLog      string        `json:"build_log,omitempty"`
+	RuntimeLog    string        `json:"runtime_log,omitempty"`
+	ErrorMessage  string        `json:"error_message,omitempty"`
+}
+
 // ReleaseLogsResponse is the payload for GET /v1/apps/{id}/deployments/latest/logs
 // and GET /v1/apps/{id}/releases/{releaseID}/logs.
 type ReleaseLogsResponse struct {
