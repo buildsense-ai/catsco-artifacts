@@ -145,6 +145,7 @@ type Artifact struct {
 	AlwaysOn      bool        `json:"always_on"`
 	ForkedFromID  string      `json:"forked_from_id,omitempty"`
 	URL           string      `json:"url,omitempty"`
+	GitURL        string      `json:"git_url,omitempty"`
 	CreatedAt     time.Time   `json:"created_at"`
 	UpdatedAt     time.Time   `json:"updated_at"`
 }
@@ -180,6 +181,14 @@ type UpdateArtifactRequest struct {
 	AlwaysOn    *bool       `json:"always_on,omitempty"`
 }
 
+// ForkArtifactRequest is the optional payload for POST /v1/apps/{id}/fork.
+type ForkArtifactRequest struct {
+	Slug        string     `json:"slug,omitempty"`
+	Title       string     `json:"title,omitempty"`
+	Description string     `json:"description,omitempty"`
+	Visibility  Visibility `json:"visibility,omitempty"`
+}
+
 // ListArtifactsResponse is the payload for GET /v1/apps.
 type ListArtifactsResponse struct {
 	Artifacts []Artifact `json:"artifacts"`
@@ -206,9 +215,36 @@ type DeployResponse struct {
 	Release  Release  `json:"release"`
 }
 
+// RollbackRequest is the optional payload for POST /v1/apps/{id}/rollback.
+// When ReleaseID is omitted, the platform rolls back to the most recent
+// previous healthy Release.
+type RollbackRequest struct {
+	ReleaseID string `json:"release_id,omitempty"`
+}
+
+// RollbackResponse is the payload for POST /v1/apps/{id}/rollback.
+type RollbackResponse struct {
+	Artifact Artifact `json:"artifact"`
+	Release  Release  `json:"release"`
+}
+
 // ListReleasesResponse is the payload for GET /v1/apps/{id}/releases.
 type ListReleasesResponse struct {
 	Releases []Release `json:"releases"`
+}
+
+// ReleaseLogsResponse is the payload for GET /v1/apps/{id}/deployments/latest/logs
+// and GET /v1/apps/{id}/releases/{releaseID}/logs.
+type ReleaseLogsResponse struct {
+	ArtifactID   string        `json:"artifact_id"`
+	ReleaseID    string        `json:"release_id"`
+	Version      int           `json:"version"`
+	CommitSHA    string        `json:"commit_sha,omitempty"`
+	Mode         HostingMode   `json:"mode"`
+	Status       ReleaseStatus `json:"status"`
+	BuildLog     string        `json:"build_log"`
+	ErrorMessage string        `json:"error_message,omitempty"`
+	CreatedAt    time.Time     `json:"created_at"`
 }
 
 // ErrorResponse is the canonical error payload returned by the HTTP API.
