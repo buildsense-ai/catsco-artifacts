@@ -1,0 +1,162 @@
+---
+name: artifact-builder
+description: Build, configure, deploy, debug, inspect, or automate hosted Artifacts on catsco-artifacts. Use when creating a new static or dynamic Artifact from starter templates, writing artifact.json (start, healthcheck, actions, schedules, guide_path), isolating per-Visitor /data storage, calling PLATFORM_API_URL for Session Grant injections, or operating Artifacts with artifact-cli.
+---
+
+# Artifact Builder
+
+Build and operate **Artifact**s on `catsco-artifacts` using canonical domain terms (`Artifact`, `Release`, `Action`, `Session Grant`, `Visitor`).
+
+## Workflow
+
+1. **Choose hosting mode and start from a template.**
+   - Pure client-side UI (no backend state, no **Action**s): copy `templates/static`.
+   - Backend API, persistent `/data`, declared **Action**s, schedules, or Agent injection: copy `templates/node` (Node.js) or `templates/python` (Python 3).
+   - *Done when*: workspace contains `artifact.json`, `SKILL.md`, and either `index.html` (static) or the server entrypoint (dynamic).
+2. **Implement storage isolation and `artifact.json` contract.**
+   - Dynamic **Artifact**s read `PORT` and `DATA_DIR`, expose `healthcheck`, isolate personal state per `X-Catsco-User-Id`, and declare every Agent-callable **Action** in `artifact.json`.
+   - Write `/SKILL.md` documenting how Agents should use declared **Action**s.
+   - *Done when*: every declared **Action** path exists, healthcheck returns HTTP 200, and personal reads/writes reject missing `X-Catsco-User-Id` with HTTP 401.
+3. **Create and deploy a Release.**
+   - Create the **Artifact** (`artifact-cli create <slug> --title "..." --visibility private|friends|public`), then publish with `artifact-cli deploy <artifact-id> .` (or `git push` to the **Artifact**'s `git_url`).
+   - *Done when*: the command returns a promoted `live` **Release** ID and subdomain URL (`<slug>.artifact.<domain>`).
+4. **Verify live behavior and self-diagnose failures.**
+   - Run `artifact-cli inspect <artifact-id>` to confirm declared **Action**s and `/SKILL.md` load cleanly; exercise **Action**s with `artifact-cli call`.
+   - If a **Release** fails validation or healthcheck, the previous live **Release** stays online; run `artifact-cli logs <artifact-id>` to read build/startup output, fix the issue, and redeploy (or run `artifact-cli rollback <artifact-id>`).
+   - *Done when*: `inspect` matches expected **Action**s and live calls succeed with isolated **Visitor** state.
+
+---
+
+## Static vs. Dynamic Detection
+
+The Release pipeline infers hosting mode directly from `artifact.json`:
+
+| `artifact.json` | Detected Mode | Requirement |
+|---|---|---|
+| `"start"` is non-empty | `dynamic` | Builds container (auto-generated Dockerfile for `node`/`python`, or custom `Dockerfile`), mounts `/data`, gates promotion on `healthcheck`. |
+| `"start"` is omitted/empty | `static` | Serves files directly without a container; requires `index.html` at the archive root. |
+| No `"start"` and no `index.html` | Rejected (HTTP 422) | Fails validation without touching the current live **Release**. |
+
+## Container Runtime Contract (Dynamic Artifacts)
+
+- **Environment variables injected by the runtime**:
+  - `PORT`: TCP port to bind on `0.0.0.0` (matches `artifact.json` `port`, default `8080`).
+  - `DATA_DIR`: persistent writable directory (`/data` in containers). Preserved untouched across every new **Release** and rollback.
+  - `APP_ID`: current **Artifact** ID.
+  - `PLATFORM_API_URL`: fixed per-**Artifact** platform endpoint for **Session Grant** callbacks (already path-authenticated; attach `Authorization: Bearer $PLATFORM_API_TOKEN` when `PLATFORM_API_TOKEN` is also set).
+- **Lifecycle & health**:
+  - `healthcheck`: HTTP path polled until `2xx` before promoting traffic (default `/healthz`).
+  - **Idle auto-sleep**: dynamic containers sleep after 15 minutes of inactivity and cold-wake transparently on the next request. Owners can opt out via `always_on: true` (`PATCH /v1/apps/{id}` or Management UI).
+  - **Crash recovery**: exited containers auto-restart with backoff up to 3 attempts before marking `unhealthy`.
+  - **Isolation & egress**: hard CPU/memory/PID/tmpfs caps apply; outbound traffic allows public HTTP/HTTPS via `HTTP_PROXY`/`HTTPS_PROXY` while private, host, and metadata IPs are blocked.
+
+## Trusted Visitor Headers & `/data` Isolation
+
+The edge gateway strips all client-supplied `X-Catsco-*` headers on ingress and stamps trusted headers from the platform Auth seam:
+
+| Header | Meaning |
+|---|---|
+| `X-Catsco-User-Id` | Authenticated **Visitor** ID (absent for anonymous **Visitor**s on public **Artifact**s). |
+| `X-Catsco-User-Name` | Authenticated **Visitor** display name. |
+| `X-Catsco-Artifact-Id` | Target **Artifact** ID. |
+| `X-Catsco-Artifact-Slug` | Target **Artifact** subdomain slug. |
+| `X-Catsco-Actor-Type` | Stamped on **Action** proxy calls (`agent`). |
+| `X-Catsco-Is-Owner` | `"true"` or `"false"` stamped on **Action** proxy calls. |
+
+**Per-Visitor storage rules**:
+- Key every personal record under `${DATA_DIR}/users/` using a traversal-proof, collision-proof filename derived from `X-Catsco-User-Id` (for example `<sanitized-prefix>_<sha256-hex-16>.json`) and verify the resolved path stays inside `${DATA_DIR}/users/`.
+- Write files atomically (write temp file in the same directory, then rename).
+- Allow anonymous `GET` browsing on public **Artifact**s when appropriate; return `401` on personal reads/writes whenever `X-Catsco-User-Id` is empty.
+
+## `artifact.json` Contract (`actions[]`, `guide_path`, `schedules[]`)
+
+```json
+{
+  "name": "my-notes",
+  "title": "My Notes",
+  "description": "Personal notes with Agent collaboration.",
+  "runtime": "node",
+  "build": "",
+  "start": "node server.js",
+  "port": 8080,
+  "healthcheck": "/healthz",
+  "guide_path": "/SKILL.md",
+  "actions": [
+    {
+      "name": "list_notes",
+      "description": "List notes for the authenticated Visitor.",
+      "method": "GET",
+      "path": "/api/notes",
+      "access": "read",
+      "auth": "required"
+    },
+    {
+      "name": "add_note",
+      "description": "Save a new note for the authenticated Visitor.",
+      "method": "POST",
+      "path": "/api/notes",
+      "access": "write",
+      "auth": "required",
+      "input_schema": {
+        "type": "object",
+        "required": ["text"],
+        "properties": { "text": { "type": "string" } }
+      }
+    }
+  ],
+  "schedules": [
+    {
+      "name": "daily-digest",
+      "cron": "0 9 * * *",
+      "method": "POST",
+      "path": "/api/cron/digest"
+    }
+  ]
+}
+```
+
+- **`actions[]`**: `method` defaults to `POST`; write actions (`POST`/`PUT`/`PATCH`/`DELETE` or `access: "write"`) and `auth: "required"` enforce an authenticated **Visitor**; `auth: "owner"` or `access: "owner"` restricts invocation to the **Artifact** owner.
+- **`guide_path`**: defaults to `/SKILL.md` and is returned inline by `GET /v1/apps/{id}/manifest` and `artifact-cli inspect`.
+- **`schedules[]`**: standard 5-field UTC cron expressions (`min hour dom month dow`). The scheduler wakes sleeping dynamic **Artifact**s and stamps `X-Catsco-Schedule-Name`.
+
+## Proactive Agent Triggers (`PLATFORM_API_URL`)
+
+An **Artifact** triggers a **Visitor**'s granted Agent destination by calling `PLATFORM_API_URL` directly—never store ChatHub URLs or grant tokens inside **Artifact** code:
+
+- **Create a new visible task session**: `POST ${PLATFORM_API_URL}/sessions/create`
+  ```json
+  { "user_id": "<X-Catsco-User-Id>", "title": "Daily summary", "prompt": "Review open tasks", "idempotency_key": "<unique-key>" }
+  ```
+- **Inject a visible message**: `POST ${PLATFORM_API_URL}/sessions/inject`
+  ```json
+  { "user_id": "<X-Catsco-User-Id>", "session_id": "<optional>", "message": "Summarize my notes", "idempotency_key": "<unique-key>" }
+  ```
+
+Always supply an `idempotency_key` so retries deduplicate cleanly. Handle platform responses explicitly in your UI/API:
+- `403` with `code: "grant_required"`: **Visitor** has not authorized a **Session Grant** yet; surface `grant_url` (when present) or prompt them to authorize a **Session Grant** in the Management UI.
+- `403` with `code: "grant_paused"`: **Visitor** paused their **Session Grant**; stop retrying and inform them they can resume it anytime.
+- `429` with `Retry-After`: burst circuit-breaker or hourly/daily budget hit; back off instead of looping.
+
+## `artifact-cli` Workflows & Starter Templates
+
+Set `ARTIFACT_SERVER_URL` (default `http://localhost:8080`) and `ARTIFACT_TOKEN` (or pass `--server`, `--token`, `--json` on any command).
+
+```bash
+# Dev / Ops lifecycle
+artifact-cli create my-notes --title "My Notes" --visibility private
+artifact-cli deploy <artifact-id> ./templates/node
+artifact-cli logs <artifact-id> [--release <release-id>]
+artifact-cli rollback <artifact-id> [--release <release-id>]
+artifact-cli fork <public-artifact-id> [--slug my-fork]
+
+# Runtime collaboration (any Harness)
+artifact-cli list [--mine] [--visibility public]
+artifact-cli inspect <artifact-id>
+artifact-cli call <artifact-id> add_note --data '{"text":"Ship v1"}'
+artifact-cli call <artifact-id> list_notes --query limit=10
+```
+
+Starter templates in this repository:
+- `templates/static` — zero-container static web app (`artifact.json` without `start`, `index.html`, `SKILL.md`).
+- `templates/node` — zero-dependency Node.js dynamic server (`artifact.json`, `package.json`, `server.js`, `SKILL.md`).
+- `templates/python` — zero-dependency Python 3 dynamic server (`artifact.json`, `server.py`, `SKILL.md`).
