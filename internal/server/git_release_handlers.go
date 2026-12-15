@@ -21,7 +21,7 @@ func (s *Server) registerGitAndReleaseRoutes() {
 	s.api.HandleFunc("GET /git/{repo}/info/refs", s.handleGitInfoRefs)
 	s.api.HandleFunc("POST /git/{repo}/git-upload-pack", s.handleGitUploadPack)
 	s.api.HandleFunc("POST /git/{repo}/git-receive-pack", s.handleGitReceivePack)
-	s.api.HandleFunc("GET /v1/apps/{id}/deployments/latest/logs", s.handleLatestDeploymentLogs)
+	s.api.HandleFunc("GET /v1/apps/{id}/deployments/latest/logs", s.handleLatestReleaseLogs)
 	s.api.HandleFunc("GET /v1/apps/{id}/releases/{releaseID}/logs", s.handleReleaseLogs)
 	s.api.HandleFunc("POST /v1/apps/{id}/rollback", s.handleRollbackArtifact)
 	s.api.HandleFunc("POST /v1/apps/{id}/fork", s.handleForkArtifact)
@@ -230,8 +230,8 @@ func toReleaseLogsResponse(rel contract.Release) contract.ReleaseLogsResponse {
 	}
 }
 
-func (s *Server) handleLatestDeploymentLogs(w http.ResponseWriter, r *http.Request) {
-	art, _, ok := s.requireOwnerArtifact(w, r, "only the artifact owner can inspect deployment logs")
+func (s *Server) handleLatestReleaseLogs(w http.ResponseWriter, r *http.Request) {
+	art, _, ok := s.requireOwnerArtifact(w, r, "only the artifact owner can inspect Release logs")
 	if !ok {
 		return
 	}
@@ -435,7 +435,7 @@ func generateForkSlug(srcSlug string) string {
 		base = strings.TrimRight(base[:maxBase], "-")
 	}
 	if base == "" {
-		base = "app"
+		base = "artifact"
 	}
 	return base + suffix
 }

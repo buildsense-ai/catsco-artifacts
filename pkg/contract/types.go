@@ -86,8 +86,8 @@ type ActionSpec struct {
 	Description  string          `json:"description,omitempty"`
 	Method       string          `json:"method,omitempty"`
 	Path         string          `json:"path"`
-	Auth         string          `json:"auth,omitempty"`
-	Access       string          `json:"access,omitempty"`
+	Auth         ActionAuth      `json:"auth,omitempty"`
+	Access       ActionAccess    `json:"access,omitempty"`
 	ReadOnly     *bool           `json:"read_only,omitempty"`
 	InputSchema  json.RawMessage `json:"input_schema,omitempty"`
 	OutputSchema json.RawMessage `json:"output_schema,omitempty"`

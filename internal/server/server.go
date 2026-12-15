@@ -336,27 +336,8 @@ func (s *Server) handleGetArtifact(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpdateArtifact(w http.ResponseWriter, r *http.Request) {
-	ident, err := s.cfg.Auth.Verify(r.Context(), auth.ExtractVerifyRequest(r, ""))
-	if err != nil {
-		writeError(w, http.StatusBadGateway, "auth_error", "failed to verify identity")
-		return
-	}
-	if !ident.Authenticated || ident.UserID == "" {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
-		return
-	}
-
-	art, err := s.cfg.Store.GetArtifactByID(r.Context(), r.PathValue("id"))
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "not_found", "artifact not found")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "store_error", "failed to load artifact")
-		return
-	}
-	if art.OwnerID != ident.UserID {
-		writeError(w, http.StatusForbidden, "forbidden", "only the artifact owner can modify settings")
+	art, _, ok := s.requireOwnerArtifact(w, r, "only the artifact owner can modify settings")
+	if !ok {
 		return
 	}
 
@@ -401,27 +382,8 @@ func (s *Server) handleUpdateArtifact(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteArtifact(w http.ResponseWriter, r *http.Request) {
-	ident, err := s.cfg.Auth.Verify(r.Context(), auth.ExtractVerifyRequest(r, ""))
-	if err != nil {
-		writeError(w, http.StatusBadGateway, "auth_error", "failed to verify identity")
-		return
-	}
-	if !ident.Authenticated || ident.UserID == "" {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
-		return
-	}
-
-	art, err := s.cfg.Store.GetArtifactByID(r.Context(), r.PathValue("id"))
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "not_found", "artifact not found")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "store_error", "failed to load artifact")
-		return
-	}
-	if art.OwnerID != ident.UserID {
-		writeError(w, http.StatusForbidden, "forbidden", "only the artifact owner can delete this artifact")
+	art, _, ok := s.requireOwnerArtifact(w, r, "only the artifact owner can delete this artifact")
+	if !ok {
 		return
 	}
 
@@ -481,28 +443,8 @@ func (s *Server) handleAccessCheck(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeployArtifact(w http.ResponseWriter, r *http.Request) {
-	ident, err := s.cfg.Auth.Verify(r.Context(), auth.ExtractVerifyRequest(r, ""))
-	if err != nil {
-		writeError(w, http.StatusBadGateway, "auth_error", "failed to verify identity")
-		return
-	}
-	if !ident.Authenticated || ident.UserID == "" {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
-		return
-	}
-
-	artifactID := r.PathValue("id")
-	art, err := s.cfg.Store.GetArtifactByID(r.Context(), artifactID)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "not_found", "artifact not found")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "store_error", "failed to load artifact")
-		return
-	}
-	if art.OwnerID != ident.UserID {
-		writeError(w, http.StatusForbidden, "forbidden", "only the artifact owner can deploy new releases")
+	art, _, ok := s.requireOwnerArtifact(w, r, "only the artifact owner can deploy new releases")
+	if !ok {
 		return
 	}
 
@@ -546,27 +488,8 @@ func (s *Server) handleDeployArtifact(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListReleases(w http.ResponseWriter, r *http.Request) {
-	ident, err := s.cfg.Auth.Verify(r.Context(), auth.ExtractVerifyRequest(r, ""))
-	if err != nil {
-		writeError(w, http.StatusBadGateway, "auth_error", "failed to verify identity")
-		return
-	}
-	if !ident.Authenticated || ident.UserID == "" {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
-		return
-	}
-
-	art, err := s.cfg.Store.GetArtifactByID(r.Context(), r.PathValue("id"))
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "not_found", "artifact not found")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "store_error", "failed to load artifact")
-		return
-	}
-	if art.OwnerID != ident.UserID {
-		writeError(w, http.StatusForbidden, "forbidden", "only the artifact owner can inspect releases")
+	art, _, ok := s.requireOwnerArtifact(w, r, "only the artifact owner can inspect releases")
+	if !ok {
 		return
 	}
 
@@ -582,27 +505,8 @@ func (s *Server) handleListReleases(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetLogs(w http.ResponseWriter, r *http.Request) {
-	ident, err := s.cfg.Auth.Verify(r.Context(), auth.ExtractVerifyRequest(r, ""))
-	if err != nil {
-		writeError(w, http.StatusBadGateway, "auth_error", "failed to verify identity")
-		return
-	}
-	if !ident.Authenticated || ident.UserID == "" {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
-		return
-	}
-
-	art, err := s.cfg.Store.GetArtifactByID(r.Context(), r.PathValue("id"))
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "not_found", "artifact not found")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "store_error", "failed to load artifact")
-		return
-	}
-	if art.OwnerID != ident.UserID {
-		writeError(w, http.StatusForbidden, "forbidden", "only the artifact owner can inspect logs")
+	art, _, ok := s.requireOwnerArtifact(w, r, "only the artifact owner can inspect logs")
+	if !ok {
 		return
 	}
 

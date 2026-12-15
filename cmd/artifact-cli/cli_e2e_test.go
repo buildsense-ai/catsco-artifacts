@@ -836,7 +836,7 @@ func TestCLIInspectAndCallActions(t *testing.T) {
 	if err := json.Unmarshal([]byte(callAdd.Stdout), &addOut); err != nil {
 		t.Fatalf("decode call add_item --json: %v\nstdout=%s", err, callAdd.Stdout)
 	}
-	if addOut.Status != http.StatusCreated || addOut.Data.Created.Name != "oat-milk" || addOut.Data.Created.UserID != "user_alice" || addOut.Data.Created.Actor != contract.ActorTypeAgent || addOut.Data.Idem != "idem-1" {
+	if addOut.Status != http.StatusCreated || addOut.Data.Created.Name != "oat-milk" || addOut.Data.Created.UserID != "user_alice" || addOut.Data.Created.Actor != string(contract.ActorTypeAgent) || addOut.Data.Idem != "idem-1" {
 		t.Fatalf("unexpected call add_item output: %+v", addOut)
 	}
 

@@ -19,7 +19,6 @@ import (
 const (
 	defaultTickInterval   = 15 * time.Second
 	defaultRequestTimeout = 30 * time.Second
-	actorTypeSchedule     = "schedule"
 )
 
 // RunResult summarizes one scheduled HTTP wakeup execution.
@@ -247,7 +246,7 @@ func (s *Scheduler) executeJob(ctx context.Context, j dueJob) RunResult {
 	}
 	req.Header.Set(contract.HeaderArtifactID, j.art.ID)
 	req.Header.Set(contract.HeaderArtifactSlug, j.art.Slug)
-	req.Header.Set(contract.HeaderActorType, actorTypeSchedule)
+	req.Header.Set(contract.HeaderActorType, string(contract.ActorTypeSchedule))
 	req.Header.Set(contract.HeaderScheduleName, j.name)
 
 	resp, err := s.client.Do(req)

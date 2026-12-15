@@ -1,7 +1,6 @@
 package gitrepo
 
 import (
-	"archive/tar"
 	"bytes"
 	"compress/gzip"
 	"context"
@@ -11,19 +10,18 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"path"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+
+	"github.com/buildsense-ai/catsco-artifacts/internal/archive"
 )
 
 const (
-	defaultBranch     = "main"
-	authorName        = "catsco-artifacts"
-	authorEmail       = "platform@catsco.local"
-	maxExtractedFiles = 10000
-	maxExtractedBytes = 128 << 20
+	defaultBranch = "main"
+	authorName    = "catsco-artifacts"
+	authorEmail   = "platform@catsco.local"
 )
 
 // PushEvent describes a branch update received via git push.
@@ -401,7 +399,7 @@ func (m *Manager) ExtractCommit(ctx context.Context, artifactID, commitSHA, dest
 	if err != nil {
 		return fmt.Errorf("git archive %s: %w", commitSHA, err)
 	}
-	return extractTarStream(bytes.NewReader(tarBytes), destDir)
+	return archive.ExtractTarStream(bytes.NewReader(tarBytes), destDir, archive.DefaultMaxFiles, archive.DefaultMaxBytes)
 }
 
 func (m *Manager) listHeadRefs(ctx context.Context, repoPath string) map[string]string {
@@ -439,118 +437,6 @@ func (m *Manager) detectUpdatedBranch(ctx context.Context, repoPath string, befo
 	}
 	sort.Strings(changed)
 	return changed[0], after[changed[0]]
-}
-
-func extractTarStream(r io.Reader, destDir string) error {
-	if err := os.MkdirAll(destDir, 0o755); err != nil {
-		return fmt.Errorf("create release directory: %w", err)
-	}
-	tr := tar.NewReader(r)
-	var fileCount int
-	var totalBytes int64
-
-	for {
-		hdr, err := tr.Next()
-		if errors.Is(err, io.EOF) {
-			break
-		}
-		if err != nil {
-			return fmt.Errorf("read git archive tar: %w", err)
-		}
-		if hdr.Typeflag == tar.TypeXGlobalHeader || hdr.Typeflag == tar.TypeXHeader {
-			continue
-		}
-
-		cleanRel, skip, err := cleanRelPath(hdr.Name)
-		if err != nil {
-			return err
-		}
-		if skip {
-			continue
-		}
-
-		targetPath, err := safeJoinPath(destDir, cleanRel)
-		if err != nil {
-			return err
-		}
-
-		switch hdr.Typeflag {
-		case tar.TypeDir:
-			if err := os.MkdirAll(targetPath, 0o755); err != nil {
-				return fmt.Errorf("create dir %q: %w", cleanRel, err)
-			}
-		case tar.TypeReg:
-			fileCount++
-			if fileCount > maxExtractedFiles {
-				return fmt.Errorf("repository exceeds maximum file count (%d)", maxExtractedFiles)
-			}
-			n, err := writeFileWithBudget(targetPath, tr, maxExtractedBytes-totalBytes)
-			if err != nil {
-				return fmt.Errorf("extract %q: %w", cleanRel, err)
-			}
-			totalBytes += n
-		case tar.TypeSymlink, tar.TypeLink:
-			return fmt.Errorf("symlinks and hardlinks are not allowed in Artifact releases (%q)", cleanRel)
-		}
-	}
-	return nil
-}
-
-func cleanRelPath(raw string) (string, bool, error) {
-	p := strings.ReplaceAll(raw, "\\", "/")
-	for strings.HasPrefix(p, "./") {
-		p = strings.TrimPrefix(p, "./")
-	}
-	if p == "" || p == "." || p == "/" {
-		return "", true, nil
-	}
-	if strings.HasPrefix(p, "/") {
-		return "", false, fmt.Errorf("path %q must be relative", raw)
-	}
-	cleaned := path.Clean(p)
-	if cleaned == "." {
-		return "", true, nil
-	}
-	if cleaned == ".." || strings.HasPrefix(cleaned, "../") {
-		return "", false, fmt.Errorf("path %q escapes release root", raw)
-	}
-	return cleaned, false, nil
-}
-
-func safeJoinPath(destDir, relPath string) (string, error) {
-	base := filepath.Clean(destDir)
-	full := filepath.Join(base, filepath.FromSlash(relPath))
-	rel, err := filepath.Rel(base, full)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("path %q escapes release root", relPath)
-	}
-	return full, nil
-}
-
-func writeFileWithBudget(targetPath string, r io.Reader, remainingBudget int64) (int64, error) {
-	if remainingBudget < 0 {
-		return 0, fmt.Errorf("repository exceeds maximum uncompressed size (%d bytes)", maxExtractedBytes)
-	}
-	if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
-		return 0, err
-	}
-	f, err := os.OpenFile(targetPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
-	if err != nil {
-		return 0, err
-	}
-	limited := io.LimitReader(r, remainingBudget+1)
-	n, copyErr := io.Copy(f, limited)
-	closeErr := f.Close()
-	if copyErr != nil {
-		return n, copyErr
-	}
-	if closeErr != nil {
-		return n, closeErr
-	}
-	if n > remainingBudget {
-		return n, fmt.Errorf("repository exceeds maximum uncompressed size (%d bytes)", maxExtractedBytes)
-	}
-	return n, nil
 }
 
 func (m *Manager) defaultBranchRef(ctx context.Context, repoPath string) string {

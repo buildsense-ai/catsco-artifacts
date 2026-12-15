@@ -64,6 +64,12 @@ func Materialize(name, dstDir string) error {
 		if p == tpl {
 			return nil
 		}
+		if d.IsDir() && d.Name() == "__pycache__" {
+			return fs.SkipDir
+		}
+		if !d.IsDir() && strings.HasSuffix(d.Name(), ".pyc") {
+			return nil
+		}
 		rel := strings.TrimPrefix(p, tpl+"/")
 		if rel == "" || strings.HasPrefix(rel, "/") || strings.Contains(rel, "..") {
 			return fmt.Errorf("invalid embedded template path %q", p)

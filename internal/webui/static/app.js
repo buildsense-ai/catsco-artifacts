@@ -416,14 +416,12 @@
     const releasesRows = state.releases
       .map((rel) => {
         const canRollback = isOwner && rel.id !== art.live_release_id && (rel.status === "superseded" || rel.status === "live");
-        const sha = rel.commit_sha ? rel.commit_sha.slice(0, 8) : "-";
         return `
           <tr>
             <td class="mono">v${escapeHtml(rel.version)}</td>
             <td class="mono">${escapeHtml(rel.id)}</td>
             <td><span class="badge">${escapeHtml(rel.mode)}</span></td>
             <td><span class="badge ${statusBadgeClass(rel.status)}">${escapeHtml(rel.status)}</span></td>
-            <td class="mono">${escapeHtml(sha)}</td>
             <td>${escapeHtml(formatTime(rel.created_at))}</td>
             <td>
               <div class="control-group">
@@ -496,11 +494,17 @@
             <div class="meta-label">Subdomain URL</div>
             <div class="meta-value mono">${art.url ? `<a href="${escapeHtml(art.url)}" target="_blank" rel="noopener">${escapeHtml(art.url)}</a>` : "-"}</div>
           </div>
-          <div>
-            <div class="meta-label">Git Remote</div>
-            <div class="meta-value mono">${escapeHtml(art.git_url || "-")}</div>
-          </div>
         </div>
+
+        ${isOwner ? `
+          <details style="margin-top: 12px;">
+            <summary class="muted" style="cursor: pointer; font-size: 13px;">Agent / Developer Info</summary>
+            <div style="margin-top: 8px; font-size: 13px;" class="mono muted">
+              <div>CLI Deploy: artifact-cli deploy ${escapeHtml(art.id)} ./dir</div>
+              ${art.git_url ? `<div>Source URL: ${escapeHtml(art.git_url)}</div>` : ""}
+            </div>
+          </details>
+        ` : ""}
 
         ${isOwner ? `
           <div class="settings-bar">
@@ -531,18 +535,17 @@
             <table class="table">
               <thead>
                 <tr>
-                  <th>Ver</th>
+                  <th>Release</th>
                   <th>Release ID</th>
                   <th>Mode</th>
                   <th>Status</th>
-                  <th>Commit</th>
                   <th>Created</th>
                   <th>Actions</th>
                 </tr>
               </thead>
               <tbody>${releasesRows}</tbody>
             </table>
-          ` : `<p class="muted">No Releases deployed yet. Deploy with <span class="mono">artifact-cli deploy ${escapeHtml(art.id)} ./dir</span> or <span class="mono">git push</span>.</p>`}
+          ` : `<p class="muted">No Releases deployed yet. Ask your Agent to publish the first Release.</p>`}
         </div>
 
         <div class="card">

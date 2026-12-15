@@ -4,8 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/url"
-	"path"
 	"strconv"
 	"strings"
 	"time"
@@ -217,33 +215,9 @@ func ValidateScheduleSpec(spec contract.ScheduleSpec) (CronSchedule, string, str
 		return CronSchedule{}, "", "", "", fmt.Errorf("unsupported schedule HTTP method %q", spec.Method)
 	}
 
-	cleanPath, rawQuery, err := sanitizeSchedulePath(spec.Path)
+	cleanPath, rawQuery, err := contract.ParseRelativePath(spec.Path, "schedule")
 	if err != nil {
 		return CronSchedule{}, "", "", "", err
 	}
 	return cronExpr, method, cleanPath, rawQuery, nil
-}
-
-func sanitizeSchedulePath(rawPath string) (string, string, error) {
-	rawPath = strings.TrimSpace(rawPath)
-	if rawPath == "" || !strings.HasPrefix(rawPath, "/") || strings.HasPrefix(rawPath, "//") {
-		return "", "", errors.New("schedule path must start with a single '/'")
-	}
-	if strings.ContainsRune(rawPath, '\\') || strings.ContainsRune(rawPath, '\x00') {
-		return "", "", errors.New("schedule path contains invalid characters")
-	}
-	u, err := url.Parse(rawPath)
-	if err != nil || u.Scheme != "" || u.Host != "" {
-		return "", "", errors.New("schedule path must be relative")
-	}
-	for _, seg := range strings.Split(strings.TrimPrefix(u.Path, "/"), "/") {
-		if seg == ".." {
-			return "", "", errors.New("schedule path must not contain '..'")
-		}
-	}
-	cleaned := path.Clean(u.Path)
-	if !strings.HasPrefix(cleaned, "/") {
-		return "", "", errors.New("schedule path must stay rooted at '/'")
-	}
-	return cleaned, u.RawQuery, nil
 }
