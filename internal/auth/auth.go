@@ -3,8 +3,11 @@ package auth
 import (
 	"context"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
+
+	"github.com/buildsense-ai/catsco-artifacts/pkg/contract"
 )
 
 // DevSessionCookieName is the default cookie name checked by DevVerifier when
@@ -82,6 +85,38 @@ func (d *DevVerifier) AddFriend(ownerID, friendID string) {
 		d.friends[ownerID] = make(map[string]struct{})
 	}
 	d.friends[ownerID][friendID] = struct{}{}
+}
+
+// Accounts returns a deterministic snapshot of registered local dev accounts
+// and their configured friendships for the local dev management UI.
+func (d *DevVerifier) Accounts() []contract.DevAccount {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+
+	accounts := make([]contract.DevAccount, 0, len(d.users))
+	for tok, u := range d.users {
+		var friends []string
+		if set := d.friends[u.userID]; len(set) > 0 {
+			friends = make([]string, 0, len(set))
+			for fid := range set {
+				friends = append(friends, fid)
+			}
+			sort.Strings(friends)
+		}
+		accounts = append(accounts, contract.DevAccount{
+			UserID:      u.userID,
+			DisplayName: u.displayName,
+			Token:       tok,
+			Friends:     friends,
+		})
+	}
+	sort.Slice(accounts, func(i, j int) bool {
+		if accounts[i].UserID != accounts[j].UserID {
+			return accounts[i].UserID < accounts[j].UserID
+		}
+		return accounts[i].Token < accounts[j].Token
+	})
+	return accounts
 }
 
 // Verify checks BearerToken first, falling back to the catsco_session cookie.

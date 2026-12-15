@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>catsco-artifacts — Control Plane</title>
+  <link rel="stylesheet" href="/ui/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span class="brand-name">catsco-artifacts</span>
+        <span class="brand-divider">/</span>
+        <span class="brand-subtitle">Control Plane</span>
+        <span id="dev-badge" class="badge badge-neutral hidden">Local Dev</span>
+      </div>
+
+      <div class="topbar-controls">
+        <div id="dev-account-control" class="control-group hidden">
+          <label for="account-select" class="sr-only">Visitor account</label>
+          <select id="account-select" class="input input-compact" title="Switch simulated Visitor account"></select>
+        </div>
+
+        <div id="manual-token-control" class="control-group">
+          <label for="token-input" class="sr-only">Bearer token</label>
+          <input id="token-input" type="password" class="input input-compact" placeholder="Bearer token (optional)" autocomplete="off">
+          <button id="token-apply-btn" type="button" class="btn btn-secondary btn-compact">Apply</button>
+        </div>
+
+        <button id="refresh-all-btn" type="button" class="btn btn-secondary btn-compact">Refresh</button>
+      </div>
+    </header>
+
+    <nav class="subnav" aria-label="Workspace sections">
+      <div class="tabs" role="tablist">
+        <button class="tab active" data-tab="artifacts" role="tab" aria-selected="true">Artifacts</button>
+        <button class="tab" data-tab="grants" role="tab" aria-selected="false">Session Grants</button>
+        <button id="tab-inbox-btn" class="tab hidden" data-tab="inbox" role="tab" aria-selected="false">Dev Inbox <span id="inbox-count" class="count-pill">0</span></button>
+      </div>
+      <div id="visitor-summary" class="visitor-summary"></div>
+    </nav>
+
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+    <main class="main-content">
+      <!-- Artifacts View -->
+      <section id="view-artifacts" class="view active">
+        <div class="split-layout">
+          <aside class="sidebar-panel">
+            <div class="panel-header">
+              <h2>Artifacts</h2>
+              <div class="segmented" role="group" aria-label="Filter Artifacts">
+                <button id="filter-all-btn" type="button" class="seg-btn active">Visible</button>
+                <button id="filter-mine-btn" type="button" class="seg-btn">Mine</button>
+              </div>
+            </div>
+
+            <form id="create-artifact-form" class="card create-card">
+              <div class="card-title">New Artifact</div>
+              <div class="field">
+                <label for="create-slug">Slug</label>
+                <input id="create-slug" name="slug" class="input mono" placeholder="my-notes" required pattern="[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?">
+              </div>
+              <div class="field">
+                <label for="create-title">Title</label>
+                <input id="create-title" name="title" class="input" placeholder="My Notes">
+              </div>
+              <div class="field">
+                <label for="create-desc">Description</label>
+                <input id="create-desc" name="description" class="input" placeholder="Optional short summary">
+              </div>
+              <div class="field-row">
+                <div class="field grow">
+                  <label for="create-visibility">Visibility</label>
+                  <select id="create-visibility" name="visibility" class="input">
+                    <option value="private">private</option>
+                    <option value="friends">friends</option>
+                    <option value="public">public</option>
+                  </select>
+                </div>
+                <button type="submit" class="btn btn-primary align-end">Create</button>
+              </div>
+            </form>
+
+            <div id="artifact-list" class="artifact-list"></div>
+          </aside>
+
+          <section id="artifact-detail" class="detail-panel">
+            <div class="empty-state">
+              <p class="empty-title">Select an Artifact</p>
+              <p class="empty-desc">Choose an Artifact from the list or create a new one to configure visibility, Always-On, Releases, logs, and Session Grants.</p>
+            </div>
+          </section>
+        </div>
+      </section>
+
+      <!-- Session Grants View -->
+      <section id="view-grants" class="view hidden">
+        <div class="panel-header">
+          <div>
+            <h2>Session Grants</h2>
+            <p class="muted">Revocable permissions granted by the active Visitor to specific Artifacts. Pause freezes injections immediately without losing your destination binding.</p>
+          </div>
+          <button id="refresh-grants-btn" type="button" class="btn btn-secondary btn-compact">Reload</button>
+        </div>
+        <div id="all-grants-container" class="stack"></div>
+      </section>
+
+      <!-- Local Dev Inbox View -->
+      <section id="view-inbox" class="view hidden">
+        <div class="panel-header">
+          <div>
+            <h2>Local Dev Session Inbox</h2>
+            <p class="muted">Simulated CatsCompany ChatHub deliveries received via <span class="mono">PLATFORM_API_URL</span>.</p>
+          </div>
+          <div class="control-group">
+            <label class="checkbox-inline">
+              <input id="inbox-filter-me" type="checkbox">
+              <span>Current account only</span>
+            </label>
+            <button id="refresh-inbox-btn" type="button" class="btn btn-secondary btn-compact">Refresh</button>
+            <button id="clear-inbox-btn" type="button" class="btn btn-danger-outline btn-compact">Clear Inbox</button>
+          </div>
+        </div>
+
+        <div class="inbox-grid">
+          <div class="card">
+            <div class="card-header">
+              <h3>Created Sessions</h3>
+              <span id="inbox-sessions-count" class="badge badge-neutral">0</span>
+            </div>
+            <div id="inbox-sessions-list" class="stack-sm"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3>Injected Messages</h3>
+              <span id="inbox-messages-count" class="badge badge-neutral">0</span>
+            </div>
+            <div id="inbox-messages-list" class="stack-sm"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/ui/app.js" defer></script>
+</body>
+</html>
