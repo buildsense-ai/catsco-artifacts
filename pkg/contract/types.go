@@ -81,12 +81,15 @@ func ValidateSlug(slug string) error {
 
 // ActionSpec declares an Action exposed by an Artifact in artifact.json.
 type ActionSpec struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description,omitempty"`
-	Method      string          `json:"method,omitempty"`
-	Path        string          `json:"path"`
-	Auth        string          `json:"auth,omitempty"`
-	InputSchema json.RawMessage `json:"input_schema,omitempty"`
+	Name         string          `json:"name"`
+	Description  string          `json:"description,omitempty"`
+	Method       string          `json:"method,omitempty"`
+	Path         string          `json:"path"`
+	Auth         string          `json:"auth,omitempty"`
+	Access       string          `json:"access,omitempty"`
+	ReadOnly     *bool           `json:"read_only,omitempty"`
+	InputSchema  json.RawMessage `json:"input_schema,omitempty"`
+	OutputSchema json.RawMessage `json:"output_schema,omitempty"`
 }
 
 // ScheduleSpec declares a periodic HTTP wakeup in artifact.json.
@@ -107,6 +110,7 @@ type Manifest struct {
 	Start       string         `json:"start,omitempty"`
 	Port        int            `json:"port,omitempty"`
 	Healthcheck string         `json:"healthcheck,omitempty"`
+	GuidePath   string         `json:"guide_path,omitempty"`
 	Actions     []ActionSpec   `json:"actions,omitempty"`
 	Schedules   []ScheduleSpec `json:"schedules,omitempty"`
 }
