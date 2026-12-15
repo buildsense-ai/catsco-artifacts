@@ -93,6 +93,80 @@ func NewPipeline(cfg Config) *Pipeline {
 	}
 }
 
+// StartSpecForRelease builds the runtime.StartSpec needed to launch or
+// rehydrate a persisted dynamic Release.
+func (p *Pipeline) StartSpecForRelease(art contract.Artifact, rel contract.Release) (runtime.StartSpec, error) {
+	manifest, err := contract.ParseManifest([]byte(rel.ManifestJSON))
+	if err != nil {
+		return runtime.StartSpec{}, fmt.Errorf("parse release manifest: %w", err)
+	}
+	dataDir := filepath.Join(p.dataDir, "volumes", art.ID)
+	platformURL, platformToken := p.resolvePlatformAuth(art.ID)
+	return runtime.StartSpec{
+		ArtifactID:       art.ID,
+		Slug:             art.Slug,
+		ReleaseID:        rel.ID,
+		SourceDir:        rel.StoragePath,
+		DataDir:          dataDir,
+		Manifest:         manifest,
+		AlwaysOn:         art.AlwaysOn,
+		PlatformAPIURL:   platformURL,
+		PlatformAPIToken: platformToken,
+	}, nil
+}
+
+// RehydrateRelease registers a single persisted dynamic Release in a sleeping
+// state with the configured RuntimeDriver so subsequent ResolveEndpoint calls
+// cold-wake it transparently.
+func (p *Pipeline) RehydrateRelease(art contract.Artifact, rel contract.Release) error {
+	if p.driver == nil || rel.Mode != contract.HostingModeDynamic {
+		return nil
+	}
+	reg, ok := p.driver.(runtime.SleepingRegistrar)
+	if !ok {
+		return nil
+	}
+	spec, err := p.StartSpecForRelease(art, rel)
+	if err != nil {
+		return err
+	}
+	reg.RegisterSleeping(spec)
+	return nil
+}
+
+// RehydrateDynamicReleases scans all live dynamic Artifacts in the store and
+// registers their live Releases as sleeping instances with the RuntimeDriver so
+// server restarts transparently cold-wake on the first incoming request or
+// scheduled wakeup.
+func (p *Pipeline) RehydrateDynamicReleases(ctx context.Context) error {
+	if p.store == nil || p.driver == nil {
+		return nil
+	}
+	reg, ok := p.driver.(runtime.SleepingRegistrar)
+	if !ok {
+		return nil
+	}
+	arts, err := p.store.ListArtifacts(ctx, store.ListFilter{})
+	if err != nil {
+		return err
+	}
+	for _, art := range arts {
+		if art.Mode != contract.HostingModeDynamic || art.LiveReleaseID == "" {
+			continue
+		}
+		rel, err := p.store.GetRelease(ctx, art.ID, art.LiveReleaseID)
+		if err != nil || rel.Mode != contract.HostingModeDynamic || rel.Status != contract.ReleaseStatusLive {
+			continue
+		}
+		spec, err := p.StartSpecForRelease(art, rel)
+		if err != nil {
+			continue
+		}
+		reg.RegisterSleeping(spec)
+	}
+	return nil
+}
+
 func (p *Pipeline) resolvePlatformAuth(artifactID string) (apiURL, token string) {
 	if p.platformURLBuilder != nil {
 		if u, t := p.platformURLBuilder(artifactID); strings.TrimSpace(u) != "" || strings.TrimSpace(t) != "" {

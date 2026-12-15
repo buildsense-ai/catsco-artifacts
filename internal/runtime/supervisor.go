@@ -83,6 +83,7 @@ var (
 	_ Driver              = (*Supervisor)(nil)
 	_ LogReader           = (*Supervisor)(nil)
 	_ LifecycleController = (*Supervisor)(nil)
+	_ SleepingRegistrar   = (*Supervisor)(nil)
 )
 
 // NewSupervisor constructs a Supervisor wrapping backend and starts its
@@ -230,6 +231,30 @@ func (s *Supervisor) Stop(ctx context.Context, artifactID, releaseID string) err
 	return firstErr
 }
 
+// RegisterSleeping registers an existing dynamic Release in StateSleeping if
+// it is not already tracked, allowing ResolveEndpoint to transparently
+// cold-wake it after a process restart.
+func (s *Supervisor) RegisterSleeping(spec StartSpec) {
+	if strings.TrimSpace(spec.ArtifactID) == "" || strings.TrimSpace(spec.ReleaseID) == "" {
+		return
+	}
+	key := instanceKey{artifactID: spec.ArtifactID, releaseID: spec.ReleaseID}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return
+	}
+	if _, exists := s.instances[key]; exists {
+		return
+	}
+	s.instances[key] = &managedInstance{
+		spec:     spec,
+		state:    StateSleeping,
+		alwaysOn: spec.AlwaysOn,
+		stopCh:   make(chan struct{}),
+	}
+}
+
 // ResolveEndpoint returns the live HTTP endpoint for (artifactID, releaseID).
 // It records activity for idle-sleep tracking and transparently holds requests
 // during cold-wake (singleflight) or in-progress crash recovery.
@@ -270,7 +295,7 @@ func (s *Supervisor) ResolveEndpoint(ctx context.Context, artifactID, releaseID 
 			stopCh := inst.stopCh
 			s.mu.Unlock()
 
-			go s.performColdWake(key, inst, spec, build, waitCh, stopCh)
+			go s.performColdWake(inst, spec, build, waitCh, stopCh)
 
 			if err := waitWithContext(ctx, waitCh); err != nil {
 				return "", err
@@ -337,7 +362,6 @@ func (s *Supervisor) Logs(ctx context.Context, artifactID, releaseID string) (st
 // of artifactID. If enabling always-on while sleeping, triggers an async wake.
 func (s *Supervisor) SetAlwaysOn(artifactID string, alwaysOn bool) {
 	type wakeTarget struct {
-		key    instanceKey
 		inst   *managedInstance
 		spec   StartSpec
 		build  BuildResult
@@ -361,7 +385,6 @@ func (s *Supervisor) SetAlwaysOn(artifactID string, alwaysOn bool) {
 			waitCh := make(chan struct{})
 			inst.wakeDone = waitCh
 			wakes = append(wakes, wakeTarget{
-				key:    k,
 				inst:   inst,
 				spec:   inst.spec,
 				build:  inst.build,
@@ -373,7 +396,7 @@ func (s *Supervisor) SetAlwaysOn(artifactID string, alwaysOn bool) {
 	s.mu.Unlock()
 
 	for _, wt := range wakes {
-		go s.performColdWake(wt.key, wt.inst, wt.spec, wt.build, wt.waitCh, wt.stopCh)
+		go s.performColdWake(wt.inst, wt.spec, wt.build, wt.waitCh, wt.stopCh)
 	}
 }
 
@@ -540,7 +563,7 @@ func (s *Supervisor) sleepInstance(inst *managedInstance, handle Handle) {
 	_ = s.backend.Remove(ctx, handle)
 }
 
-func (s *Supervisor) performColdWake(key instanceKey, inst *managedInstance, spec StartSpec, build BuildResult, waitCh, stopCh chan struct{}) {
+func (s *Supervisor) performColdWake(inst *managedInstance, spec StartSpec, build BuildResult, waitCh, stopCh chan struct{}) {
 	defer closeOnceChan(waitCh)
 
 	wakeCtx, cancel := context.WithTimeout(context.Background(), s.cfg.ColdWakeTimeout)
@@ -559,7 +582,32 @@ func (s *Supervisor) performColdWake(key instanceKey, inst *managedInstance, spe
 		}
 	}()
 
+	var buildLog string
+	if build.ImageID == "" {
+		built, buildErr := s.backend.Build(wakeCtx, spec)
+		buildLog = strings.TrimSpace(built.BuildLog)
+		if buildErr != nil {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			if buildLog != "" {
+				inst.retainedLogs = trimRetainedLogs(joinLogs(inst.retainedLogs, buildLog))
+			}
+			if inst.state == StateStopped || s.closed {
+				inst.wakeErr = ErrNotFound
+				inst.wakeDone = nil
+				return
+			}
+			inst.lastError = buildErr.Error()
+			inst.wakeErr = fmt.Errorf("build dynamic release %s on cold-wake: %w", spec.ReleaseID, buildErr)
+			inst.state = StateSleeping
+			inst.wakeDone = nil
+			return
+		}
+		build = built
+	}
+
 	handle, bootLog, err := s.launchAndVerify(wakeCtx, spec, build)
+	combinedWakeLog := joinLogs(buildLog, bootLog)
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -576,10 +624,11 @@ func (s *Supervisor) performColdWake(key instanceKey, inst *managedInstance, spe
 		return
 	}
 
-	if bootLog != "" {
-		inst.retainedLogs = trimRetainedLogs(joinLogs(inst.retainedLogs, bootLog))
+	if combinedWakeLog != "" {
+		inst.retainedLogs = trimRetainedLogs(joinLogs(inst.retainedLogs, combinedWakeLog))
 	}
 	if err != nil {
+		inst.build = build
 		inst.lastError = err.Error()
 		inst.wakeErr = err
 		inst.state = StateSleeping
@@ -588,6 +637,7 @@ func (s *Supervisor) performColdWake(key instanceKey, inst *managedInstance, spe
 	}
 
 	now := time.Now().UTC()
+	inst.build = build
 	inst.handle = handle
 	inst.state = StateRunning
 	inst.lastActivity = now

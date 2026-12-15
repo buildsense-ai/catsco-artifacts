@@ -143,7 +143,7 @@ func (s *Server) handleInvokeAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	endpoint, err := s.cfg.Driver.ResolveEndpoint(r.Context(), art.ID, rel.ID)
+	endpoint, err := s.resolveDynamicEndpoint(r.Context(), art, rel)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "runtime_unavailable", "artifact runtime is unavailable")
 		return

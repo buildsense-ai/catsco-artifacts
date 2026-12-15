@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -72,6 +73,9 @@ func New(cfg Config) *Server {
 		grants:          grantSvc,
 		subdomainSuffix: ".artifact." + cfg.Domain,
 		api:             http.NewServeMux(),
+	}
+	if cfg.Pipeline != nil && cfg.Driver != nil {
+		_ = cfg.Pipeline.RehydrateDynamicReleases(context.Background())
 	}
 	s.registerRoutes()
 	return s
@@ -694,12 +698,25 @@ func (s *Server) serveArtifactSubdomain(w http.ResponseWriter, r *http.Request, 
 	}
 }
 
+func (s *Server) resolveDynamicEndpoint(ctx context.Context, art contract.Artifact, rel contract.Release) (string, error) {
+	if s.cfg.Driver == nil {
+		return "", errors.New("dynamic runtime driver is not configured")
+	}
+	endpoint, err := s.cfg.Driver.ResolveEndpoint(ctx, art.ID, rel.ID)
+	if err != nil && errors.Is(err, runtime.ErrNotFound) && s.cfg.Pipeline != nil {
+		if rehydrateErr := s.cfg.Pipeline.RehydrateRelease(art, rel); rehydrateErr == nil {
+			endpoint, err = s.cfg.Driver.ResolveEndpoint(ctx, art.ID, rel.ID)
+		}
+	}
+	return endpoint, err
+}
+
 func (s *Server) proxyDynamicRelease(w http.ResponseWriter, r *http.Request, art contract.Artifact, rel contract.Release, ident auth.Identity) {
 	if s.cfg.Driver == nil {
 		writeError(w, http.StatusBadGateway, "runtime_unavailable", "dynamic runtime driver is not configured")
 		return
 	}
-	endpoint, err := s.cfg.Driver.ResolveEndpoint(r.Context(), art.ID, rel.ID)
+	endpoint, err := s.resolveDynamicEndpoint(r.Context(), art, rel)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "runtime_unavailable", "artifact runtime is unavailable")
 		return
