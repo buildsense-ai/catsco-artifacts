@@ -115,7 +115,12 @@ func NewSupervisor(backend Backend, cfg SupervisorConfig) *Supervisor {
 	}
 	client := cfg.HTTPClient
 	if client == nil {
-		client = &http.Client{Timeout: 3 * time.Second}
+		client = &http.Client{
+			Timeout: 3 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
 	}
 
 	s := &Supervisor{
@@ -776,7 +781,7 @@ func (s *Supervisor) launchAndVerify(ctx context.Context, spec StartSpec, build 
 				if doErr == nil {
 					_, _ = io.Copy(io.Discard, resp.Body)
 					_ = resp.Body.Close()
-					if resp.StatusCode >= 200 && resp.StatusCode < 400 {
+					if resp.StatusCode >= 200 && resp.StatusCode < 300 {
 						cancel()
 						return handle, "", nil
 					}
@@ -816,7 +821,7 @@ func (s *Supervisor) launchAndVerify(ctx context.Context, spec StartSpec, build 
 func normalizeHealthcheckPath(raw string) string {
 	p := strings.TrimSpace(raw)
 	if p == "" {
-		return "/"
+		return "/healthz"
 	}
 	if !strings.HasPrefix(p, "/") {
 		return "/" + p

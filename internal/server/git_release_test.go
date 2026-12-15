@@ -365,7 +365,10 @@ func TestFailedReleaseLogsPreserveLiveRelease(t *testing.T) {
 	mustRunGit(t, workDir, "add", "-A")
 	mustRunGit(t, workDir, "commit", "-m", "break static manifest")
 	v2SHA := mustRunGit(t, workDir, "rev-parse", "HEAD")
-	mustRunGit(t, workDir, "push", alicePushURL, "main")
+	v2PushOut := mustRunGit(t, workDir, "push", alicePushURL, "main")
+	if !strings.Contains(v2PushOut, "index.html") || !strings.Contains(v2PushOut, "artifact-cli logs") {
+		t.Fatalf("expected git push output to report actionable Release failure feedback, got:\n%s", v2PushOut)
+	}
 
 	// Previous live Release v1 must still be serving
 	page := h.doSubdomain(http.MethodGet, "logs-app", "/", "", nil)
@@ -392,7 +395,10 @@ func TestFailedReleaseLogsPreserveLiveRelease(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(workDir, "app.js"), []byte("broken"), 0o644)
 	mustRunGit(t, workDir, "add", "-A")
 	mustRunGit(t, workDir, "commit", "-m", "failing dynamic build")
-	mustRunGit(t, workDir, "push", alicePushURL, "main")
+	v3PushOut := mustRunGit(t, workDir, "push", alicePushURL, "main")
+	if !strings.Contains(v3PushOut, "missing dependency") || !strings.Contains(v3PushOut, "artifact-cli logs") {
+		t.Fatalf("expected git push output to report dynamic Release failure feedback, got:\n%s", v3PushOut)
+	}
 
 	// Still serving v1
 	page = h.doSubdomain(http.MethodGet, "logs-app", "/", "", nil)

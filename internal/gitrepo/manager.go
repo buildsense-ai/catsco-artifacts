@@ -351,6 +351,7 @@ func (m *Manager) ServeReceivePack(w http.ResponseWriter, r *http.Request, artif
 		return
 	}
 
+	var pushErr error
 	afterRefs := m.listHeadRefs(r.Context(), repoPath)
 	updatedRef, updatedSHA := m.detectUpdatedBranch(r.Context(), repoPath, beforeRefs, afterRefs)
 	if updatedRef != "" && updatedSHA != "" {
@@ -359,12 +360,23 @@ func (m *Manager) ServeReceivePack(w http.ResponseWriter, r *http.Request, artif
 			_, _ = runGitCmd(r.Context(), "", nil, nil, "--git-dir="+repoPath, "symbolic-ref", "HEAD", updatedRef)
 		}
 		if onPush != nil {
-			_ = onPush(r.Context(), PushEvent{
+			pushErr = onPush(r.Context(), PushEvent{
 				ArtifactID: artifactID,
 				Ref:        updatedRef,
 				CommitSHA:  updatedSHA,
 			})
 		}
+	}
+
+	if pushErr != nil {
+		errLine := firstLine(pushErr.Error())
+		w.Header().Set("X-Catsco-Release-Status", "failed")
+		w.Header().Set("X-Catsco-Release-Error", errLine)
+		out = injectSidebandNotice(
+			out,
+			"[catsco-artifacts] Release deployment failed: "+errLine,
+			fmt.Sprintf("[catsco-artifacts] Previous live Release remains active. Run `artifact-cli logs %s` to inspect full logs.", artifactID),
+		)
 	}
 
 	w.Header().Set("Content-Type", "application/x-git-receive-pack-result")
@@ -572,6 +584,40 @@ func serviceSubcmd(service string) (string, error) {
 
 func pktLine(payload string) string {
 	return fmt.Sprintf("%04x%s", len(payload)+4, payload)
+}
+
+func firstLine(s string) string {
+	s = strings.TrimSpace(s)
+	if idx := strings.IndexAny(s, "\r\n"); idx >= 0 {
+		s = strings.TrimSpace(s[:idx])
+	}
+	return s
+}
+
+// injectSidebandNotice splices channel-2 (remote stderr) pkt-line messages
+// before the trailing flush packet ("0000") of a sideband-framed receive-pack
+// response so `git push` prints actionable Release failure diagnostics directly
+// to the caller's terminal.
+func injectSidebandNotice(out []byte, lines ...string) []byte {
+	if len(out) < 9 || !bytes.HasSuffix(out, []byte("0000")) {
+		return out
+	}
+	// Side-band packets begin with a 4-hex length followed by channel byte 1, 2, or 3.
+	ch := out[4]
+	if ch != 1 && ch != 2 && ch != 3 {
+		return out
+	}
+	var buf bytes.Buffer
+	buf.Write(out[:len(out)-4])
+	for _, line := range lines {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		buf.WriteString(pktLine("\x02" + line + "\n"))
+	}
+	buf.WriteString("0000")
+	return buf.Bytes()
 }
 
 func decodeRequestBody(r *http.Request) (io.Reader, func(), error) {
