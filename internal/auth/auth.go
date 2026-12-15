@@ -1,0 +1,128 @@
+package auth
+
+import (
+	"context"
+	"net/http"
+	"strings"
+	"sync"
+)
+
+// DevSessionCookieName is the default cookie name checked by DevVerifier when
+// no Authorization Bearer header is supplied.
+const DevSessionCookieName = "catsco_session"
+
+// Identity is the authenticated Visitor identity resolved by an AuthVerifier.
+type Identity struct {
+	Authenticated bool   `json:"authenticated"`
+	UserID        string `json:"user_id,omitempty"`
+	DisplayName   string `json:"display_name,omitempty"`
+	IsFriend      bool   `json:"is_friend,omitempty"`
+}
+
+// VerifyRequest holds the raw credentials forwarded from an incoming HTTP request.
+type VerifyRequest struct {
+	BearerToken   string
+	CookieHeader  string
+	FriendOfOwner string
+}
+
+// Verifier is the external auth seam that validates platform tokens or session cookies.
+type Verifier interface {
+	Verify(ctx context.Context, req VerifyRequest) (Identity, error)
+}
+
+// ExtractVerifyRequest extracts Bearer token and Cookie credentials from r
+// without reading any untrusted X-Catsco-* headers.
+func ExtractVerifyRequest(r *http.Request, friendOfOwner string) VerifyRequest {
+	var token string
+	if authz := strings.TrimSpace(r.Header.Get("Authorization")); authz != "" {
+		if len(authz) > 7 && strings.EqualFold(authz[:7], "Bearer ") {
+			token = strings.TrimSpace(authz[7:])
+		}
+	}
+	return VerifyRequest{
+		BearerToken:   token,
+		CookieHeader:  r.Header.Get("Cookie"),
+		FriendOfOwner: friendOfOwner,
+	}
+}
+
+type devUser struct {
+	userID      string
+	displayName string
+}
+
+// DevVerifier is a local development and in-process testing adapter for Verifier.
+type DevVerifier struct {
+	mu      sync.RWMutex
+	users   map[string]devUser             // token -> user
+	friends map[string]map[string]struct{} // ownerID -> set of friend userIDs
+}
+
+// NewDevVerifier constructs an empty DevVerifier.
+func NewDevVerifier() *DevVerifier {
+	return &DevVerifier{
+		users:   make(map[string]devUser),
+		friends: make(map[string]map[string]struct{}),
+	}
+}
+
+// AddUser registers a Bearer/cookie token for a local user.
+func (d *DevVerifier) AddUser(token, userID, displayName string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.users[token] = devUser{userID: userID, displayName: displayName}
+}
+
+// AddFriend marks friendID as a friend of ownerID.
+func (d *DevVerifier) AddFriend(ownerID, friendID string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.friends[ownerID] == nil {
+		d.friends[ownerID] = make(map[string]struct{})
+	}
+	d.friends[ownerID][friendID] = struct{}{}
+}
+
+// Verify checks BearerToken first, falling back to the catsco_session cookie.
+func (d *DevVerifier) Verify(_ context.Context, req VerifyRequest) (Identity, error) {
+	token := strings.TrimSpace(req.BearerToken)
+	if token == "" && req.CookieHeader != "" {
+		token = parseCookieValue(req.CookieHeader, DevSessionCookieName)
+	}
+	if token == "" {
+		return Identity{Authenticated: false}, nil
+	}
+
+	d.mu.RLock()
+	u, ok := d.users[token]
+	var isFriend bool
+	if ok && req.FriendOfOwner != "" {
+		if req.FriendOfOwner == u.userID {
+			isFriend = true
+		} else if set, exists := d.friends[req.FriendOfOwner]; exists {
+			_, isFriend = set[u.userID]
+		}
+	}
+	d.mu.RUnlock()
+
+	if !ok {
+		return Identity{Authenticated: false}, nil
+	}
+	return Identity{
+		Authenticated: true,
+		UserID:        u.userID,
+		DisplayName:   u.displayName,
+		IsFriend:      isFriend,
+	}, nil
+}
+
+func parseCookieValue(cookieHeader, name string) string {
+	for _, part := range strings.Split(cookieHeader, ";") {
+		kv := strings.SplitN(strings.TrimSpace(part), "=", 2)
+		if len(kv) == 2 && strings.TrimSpace(kv[0]) == name {
+			return strings.TrimSpace(kv[1])
+		}
+	}
+	return ""
+}
