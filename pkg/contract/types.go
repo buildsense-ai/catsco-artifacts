@@ -1,0 +1,220 @@
+package contract
+
+import (
+	"encoding/json"
+	"fmt"
+	"regexp"
+	"strings"
+	"time"
+)
+
+// Trusted identity header names injected by the Artifact edge gateway after
+// stripping all client-supplied headers sharing HeaderPrefix.
+const (
+	HeaderPrefix       = "X-Catsco-"
+	HeaderUserID       = "X-Catsco-User-Id"
+	HeaderUserName     = "X-Catsco-User-Name"
+	HeaderArtifactID   = "X-Catsco-Artifact-Id"
+	HeaderArtifactSlug = "X-Catsco-Artifact-Slug"
+)
+
+// Visibility defines who may open or discover an Artifact.
+type Visibility string
+
+const (
+	VisibilityPrivate Visibility = "private"
+	VisibilityFriends Visibility = "friends"
+	VisibilityPublic  Visibility = "public"
+)
+
+// Validate checks whether Visibility is one of the canonical values.
+func (v Visibility) Validate() error {
+	switch v {
+	case VisibilityPrivate, VisibilityFriends, VisibilityPublic:
+		return nil
+	default:
+		return fmt.Errorf("invalid visibility %q: must be one of private, friends, public", v)
+	}
+}
+
+// HostingMode describes whether a Release is served directly as static files
+// or backed by a managed runtime container.
+type HostingMode string
+
+const (
+	HostingModeStatic  HostingMode = "static"
+	HostingModeDynamic HostingMode = "dynamic"
+)
+
+// ReleaseStatus tracks the lifecycle state of an immutable Release.
+type ReleaseStatus string
+
+const (
+	ReleaseStatusPending    ReleaseStatus = "pending"
+	ReleaseStatusBuilding   ReleaseStatus = "building"
+	ReleaseStatusLive       ReleaseStatus = "live"
+	ReleaseStatusFailed     ReleaseStatus = "failed"
+	ReleaseStatusSuperseded ReleaseStatus = "superseded"
+)
+
+var slugPattern = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
+
+var reservedSlugs = map[string]struct{}{
+	"api":   {},
+	"www":   {},
+	"admin": {},
+	"auth":  {},
+	"git":   {},
+}
+
+// ValidateSlug checks that slug is a valid single DNS label suitable for
+// <slug>.artifact.<domain> subdomain routing.
+func ValidateSlug(slug string) error {
+	if !slugPattern.MatchString(slug) {
+		return fmt.Errorf("invalid slug %q: must be 1-63 lowercase alphanumeric characters or hyphens, starting and ending with an alphanumeric character", slug)
+	}
+	if _, reserved := reservedSlugs[slug]; reserved {
+		return fmt.Errorf("slug %q is reserved", slug)
+	}
+	return nil
+}
+
+// ActionSpec declares an Action exposed by an Artifact in artifact.json.
+type ActionSpec struct {
+	Name        string          `json:"name"`
+	Description string          `json:"description,omitempty"`
+	Method      string          `json:"method,omitempty"`
+	Path        string          `json:"path"`
+	Auth        string          `json:"auth,omitempty"`
+	InputSchema json.RawMessage `json:"input_schema,omitempty"`
+}
+
+// ScheduleSpec declares a periodic HTTP wakeup in artifact.json.
+type ScheduleSpec struct {
+	Name   string `json:"name"`
+	Cron   string `json:"cron"`
+	Method string `json:"method,omitempty"`
+	Path   string `json:"path"`
+}
+
+// Manifest represents the parsed artifact.json contract shared by the server and CLI.
+type Manifest struct {
+	Name        string         `json:"name,omitempty"`
+	Title       string         `json:"title,omitempty"`
+	Description string         `json:"description,omitempty"`
+	Runtime     string         `json:"runtime,omitempty"`
+	Build       string         `json:"build,omitempty"`
+	Start       string         `json:"start,omitempty"`
+	Port        int            `json:"port,omitempty"`
+	Healthcheck string         `json:"healthcheck,omitempty"`
+	Actions     []ActionSpec   `json:"actions,omitempty"`
+	Schedules   []ScheduleSpec `json:"schedules,omitempty"`
+}
+
+// Mode infers HostingMode from the manifest: presence of start implies dynamic,
+// absence implies static (which requires index.html at the archive root).
+func (m Manifest) Mode() HostingMode {
+	if strings.TrimSpace(m.Start) != "" {
+		return HostingModeDynamic
+	}
+	return HostingModeStatic
+}
+
+// ParseManifest decodes artifact.json bytes into a Manifest.
+func ParseManifest(data []byte) (Manifest, error) {
+	if len(strings.TrimSpace(string(data))) == 0 {
+		return Manifest{}, nil
+	}
+	var m Manifest
+	if err := json.Unmarshal(data, &m); err != nil {
+		return Manifest{}, fmt.Errorf("invalid artifact.json: %w", err)
+	}
+	return m, nil
+}
+
+// Artifact is a hosted application entity managed by the platform.
+type Artifact struct {
+	ID            string      `json:"id"`
+	Slug          string      `json:"slug"`
+	Title         string      `json:"title"`
+	Description   string      `json:"description,omitempty"`
+	OwnerID       string      `json:"owner_id"`
+	Visibility    Visibility  `json:"visibility"`
+	Mode          HostingMode `json:"mode,omitempty"`
+	LiveReleaseID string      `json:"live_release_id,omitempty"`
+	AlwaysOn      bool        `json:"always_on"`
+	ForkedFromID  string      `json:"forked_from_id,omitempty"`
+	URL           string      `json:"url,omitempty"`
+	CreatedAt     time.Time   `json:"created_at"`
+	UpdatedAt     time.Time   `json:"updated_at"`
+}
+
+// Release is an immutable, verified snapshot of an Artifact.
+type Release struct {
+	ID           string        `json:"id"`
+	ArtifactID   string        `json:"artifact_id"`
+	Version      int           `json:"version"`
+	CommitSHA    string        `json:"commit_sha,omitempty"`
+	Mode         HostingMode   `json:"mode"`
+	Status       ReleaseStatus `json:"status"`
+	ManifestJSON string        `json:"manifest_json,omitempty"`
+	StoragePath  string        `json:"-"`
+	BuildLog     string        `json:"build_log,omitempty"`
+	ErrorMessage string        `json:"error_message,omitempty"`
+	CreatedAt    time.Time     `json:"created_at"`
+}
+
+// CreateArtifactRequest is the payload for POST /v1/apps.
+type CreateArtifactRequest struct {
+	Slug        string     `json:"slug"`
+	Title       string     `json:"title"`
+	Description string     `json:"description,omitempty"`
+	Visibility  Visibility `json:"visibility,omitempty"`
+}
+
+// UpdateArtifactRequest is the payload for PATCH /v1/apps/{id}.
+type UpdateArtifactRequest struct {
+	Title       *string     `json:"title,omitempty"`
+	Description *string     `json:"description,omitempty"`
+	Visibility  *Visibility `json:"visibility,omitempty"`
+	AlwaysOn    *bool       `json:"always_on,omitempty"`
+}
+
+// ListArtifactsResponse is the payload for GET /v1/apps.
+type ListArtifactsResponse struct {
+	Artifacts []Artifact `json:"artifacts"`
+}
+
+// AccessCheckResponse is the payload for GET /v1/apps/{id}/access.
+type AccessCheckResponse struct {
+	Allowed       bool        `json:"allowed"`
+	AppID         string      `json:"app_id,omitempty"`
+	Slug          string      `json:"slug,omitempty"`
+	Title         string      `json:"title,omitempty"`
+	URL           string      `json:"url,omitempty"`
+	Visibility    Visibility  `json:"visibility,omitempty"`
+	Mode          HostingMode `json:"mode,omitempty"`
+	IsOwner       bool        `json:"is_owner,omitempty"`
+	Authenticated bool        `json:"authenticated"`
+	VisitorUserID string      `json:"visitor_user_id,omitempty"`
+	Reason        string      `json:"reason,omitempty"`
+}
+
+// DeployResponse is the payload for POST /v1/apps/{id}/deploy.
+type DeployResponse struct {
+	Artifact Artifact `json:"artifact"`
+	Release  Release  `json:"release"`
+}
+
+// ListReleasesResponse is the payload for GET /v1/apps/{id}/releases.
+type ListReleasesResponse struct {
+	Releases []Release `json:"releases"`
+}
+
+// ErrorResponse is the canonical error payload returned by the HTTP API.
+type ErrorResponse struct {
+	Error     string `json:"error"`
+	Code      string `json:"code,omitempty"`
+	ReleaseID string `json:"release_id,omitempty"`
+	BuildLog  string `json:"build_log,omitempty"`
+}

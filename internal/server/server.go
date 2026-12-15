@@ -1,0 +1,639 @@
+package server
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"strings"
+
+	"github.com/buildsense-ai/catsco-artifacts/internal/auth"
+	"github.com/buildsense-ai/catsco-artifacts/internal/release"
+	"github.com/buildsense-ai/catsco-artifacts/internal/runtime"
+	"github.com/buildsense-ai/catsco-artifacts/internal/store"
+	"github.com/buildsense-ai/catsco-artifacts/pkg/contract"
+	"github.com/google/uuid"
+)
+
+// Config configures the Artifact control-plane and edge-gateway HTTP server.
+type Config struct {
+	Store    store.Store
+	Auth     auth.Verifier
+	Pipeline *release.Pipeline
+	Driver   runtime.Driver
+	Domain   string // e.g. "localhost" or "catsco.ai" -> <slug>.artifact.<domain>
+	Scheme   string // "http" or "https"
+}
+
+// Server serves both the control-plane API and <slug>.artifact.<domain> subdomain traffic.
+type Server struct {
+	cfg             Config
+	subdomainSuffix string
+	api             *http.ServeMux
+}
+
+// New builds an http.Handler for the Artifact platform.
+func New(cfg Config) *Server {
+	if strings.TrimSpace(cfg.Domain) == "" {
+		cfg.Domain = "localhost"
+	}
+	cfg.Domain = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(cfg.Domain), "."))
+	if strings.TrimSpace(cfg.Scheme) == "" {
+		cfg.Scheme = "https"
+	}
+
+	s := &Server{
+		cfg:             cfg,
+		subdomainSuffix: ".artifact." + cfg.Domain,
+		api:             http.NewServeMux(),
+	}
+	s.registerRoutes()
+	return s
+}
+
+func (s *Server) registerRoutes() {
+	s.api.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
+	s.api.HandleFunc("POST /v1/apps", s.handleCreateArtifact)
+	s.api.HandleFunc("GET /v1/apps", s.handleListArtifacts)
+	s.api.HandleFunc("GET /v1/apps/{id}", s.handleGetArtifact)
+	s.api.HandleFunc("PATCH /v1/apps/{id}", s.handleUpdateArtifact)
+	s.api.HandleFunc("DELETE /v1/apps/{id}", s.handleDeleteArtifact)
+	s.api.HandleFunc("GET /v1/apps/{id}/access", s.handleAccessCheck)
+	s.api.HandleFunc("POST /v1/apps/{id}/deploy", s.handleDeployArtifact)
+	s.api.HandleFunc("GET /v1/apps/{id}/releases", s.handleListReleases)
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if slug, ok := s.extractArtifactSlug(r.Host); ok {
+		s.serveArtifactSubdomain(w, r, slug)
+		return
+	}
+	s.api.ServeHTTP(w, r)
+}
+
+func (s *Server) extractArtifactSlug(rawHost string) (string, bool) {
+	host := strings.ToLower(strings.TrimSpace(rawHost))
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.TrimSuffix(host, ".")
+	if !strings.HasSuffix(host, s.subdomainSuffix) {
+		return "", false
+	}
+	slug := strings.TrimSuffix(host, s.subdomainSuffix)
+	if slug == "" || strings.Contains(slug, ".") {
+		return "", false
+	}
+	if err := contract.ValidateSlug(slug); err != nil {
+		return "", false
+	}
+	return slug, true
+}
+
+func (s *Server) artifactURL(slug string) string {
+	return fmt.Sprintf("%s://%s.artifact.%s", s.cfg.Scheme, slug, s.cfg.Domain)
+}
+
+func (s *Server) decorateArtifact(art contract.Artifact) contract.Artifact {
+	art.URL = s.artifactURL(art.Slug)
+	return art
+}
+
+func (s *Server) handleCreateArtifact(w http.ResponseWriter, r *http.Request) {
+	ident, err := s.cfg.Auth.Verify(r.Context(), auth.ExtractVerifyRequest(r, ""))
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "auth_error", "failed to verify identity")
+		return
+	}
+	if !ident.Authenticated || ident.UserID == "" {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+
+	var req contract.CreateArtifactRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON request body")
+		return
+	}
+
+	req.Slug = strings.TrimSpace(req.Slug)
+	req.Title = strings.TrimSpace(req.Title)
+	req.Description = strings.TrimSpace(req.Description)
+	if err := contract.ValidateSlug(req.Slug); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_slug", err.Error())
+		return
+	}
+	if req.Title == "" {
+		req.Title = req.Slug
+	}
+	if req.Visibility == "" {
+		req.Visibility = contract.VisibilityPrivate
+	}
+	if err := req.Visibility.Validate(); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_visibility", err.Error())
+		return
+	}
+
+	art, err := s.cfg.Store.CreateArtifact(r.Context(), contract.Artifact{
+		ID:          "art_" + uuid.NewString(),
+		Slug:        req.Slug,
+		Title:       req.Title,
+		Description: req.Description,
+		OwnerID:     ident.UserID,
+		Visibility:  req.Visibility,
+	})
+	if err != nil {
+		if errors.Is(err, store.ErrConflict) {
+			writeError(w, http.StatusConflict, "slug_taken", fmt.Sprintf("slug %q is already in use", req.Slug))
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "store_error", "failed to create artifact")
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, s.decorateArtifact(art))
+}
+
+func (s *Server) handleListArtifacts(w http.ResponseWriter, r *http.Request) {
+	baseReq := auth.ExtractVerifyRequest(r, "")
+	ident, err := s.cfg.Auth.Verify(r.Context(), baseReq)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "auth_error", "failed to verify identity")
+		return
+	}
+
+	var filter store.ListFilter
+	if strings.EqualFold(r.URL.Query().Get("mine"), "true") {
+		if !ident.Authenticated || ident.UserID == "" {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required for mine=true")
+			return
+		}
+		filter.OwnerID = ident.UserID
+	}
+	if vis := strings.TrimSpace(r.URL.Query().Get("visibility")); vis != "" {
+		v := contract.Visibility(vis)
+		if err := v.Validate(); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_visibility", err.Error())
+			return
+		}
+		filter.Visibility = v
+	}
+
+	all, err := s.cfg.Store.ListArtifacts(r.Context(), filter)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "store_error", "failed to list artifacts")
+		return
+	}
+
+	friendCache := make(map[string]bool)
+	visible := make([]contract.Artifact, 0, len(all))
+	for _, art := range all {
+		viewer := ident
+		if art.Visibility == contract.VisibilityFriends && ident.Authenticated && ident.UserID != art.OwnerID {
+			isFriend, cached := friendCache[art.OwnerID]
+			if !cached {
+				fReq := baseReq
+				fReq.FriendOfOwner = art.OwnerID
+				fIdent, err := s.cfg.Auth.Verify(r.Context(), fReq)
+				if err != nil {
+					writeError(w, http.StatusBadGateway, "auth_error", "failed to verify friend access")
+					return
+				}
+				isFriend = fIdent.Authenticated && fIdent.IsFriend
+				friendCache[art.OwnerID] = isFriend
+			}
+			viewer.IsFriend = isFriend
+		}
+		if allowed, _, _ := evaluateAccess(art, viewer); allowed {
+			visible = append(visible, s.decorateArtifact(art))
+		}
+	}
+
+	writeJSON(w, http.StatusOK, contract.ListArtifactsResponse{Artifacts: visible})
+}
+
+func (s *Server) handleGetArtifact(w http.ResponseWriter, r *http.Request) {
+	art, err := s.cfg.Store.GetArtifactByID(r.Context(), r.PathValue("id"))
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "artifact not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "store_error", "failed to load artifact")
+		return
+	}
+
+	ident, err := s.cfg.Auth.Verify(r.Context(), auth.ExtractVerifyRequest(r, art.OwnerID))
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "auth_error", "failed to verify identity")
+		return
+	}
+	if allowed, status, reason := evaluateAccess(art, ident); !allowed {
+		writeError(w, status, "access_denied", reason)
+		return
+	}
+	writeJSON(w, http.StatusOK, s.decorateArtifact(art))
+}
+
+func (s *Server) handleUpdateArtifact(w http.ResponseWriter, r *http.Request) {
+	ident, err := s.cfg.Auth.Verify(r.Context(), auth.ExtractVerifyRequest(r, ""))
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "auth_error", "failed to verify identity")
+		return
+	}
+	if !ident.Authenticated || ident.UserID == "" {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+
+	art, err := s.cfg.Store.GetArtifactByID(r.Context(), r.PathValue("id"))
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "artifact not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "store_error", "failed to load artifact")
+		return
+	}
+	if art.OwnerID != ident.UserID {
+		writeError(w, http.StatusForbidden, "forbidden", "only the artifact owner can modify settings")
+		return
+	}
+
+	var req contract.UpdateArtifactRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON request body")
+		return
+	}
+	if req.Title != nil {
+		title := strings.TrimSpace(*req.Title)
+		if title == "" {
+			writeError(w, http.StatusBadRequest, "invalid_title", "title cannot be empty")
+			return
+		}
+		art.Title = title
+	}
+	if req.Description != nil {
+		art.Description = strings.TrimSpace(*req.Description)
+	}
+	if req.Visibility != nil {
+		if err := req.Visibility.Validate(); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_visibility", err.Error())
+			return
+		}
+		art.Visibility = *req.Visibility
+	}
+	if req.AlwaysOn != nil {
+		art.AlwaysOn = *req.AlwaysOn
+	}
+
+	updated, err := s.cfg.Store.UpdateArtifact(r.Context(), art)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "store_error", "failed to update artifact")
+		return
+	}
+	writeJSON(w, http.StatusOK, s.decorateArtifact(updated))
+}
+
+func (s *Server) handleDeleteArtifact(w http.ResponseWriter, r *http.Request) {
+	ident, err := s.cfg.Auth.Verify(r.Context(), auth.ExtractVerifyRequest(r, ""))
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "auth_error", "failed to verify identity")
+		return
+	}
+	if !ident.Authenticated || ident.UserID == "" {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+
+	art, err := s.cfg.Store.GetArtifactByID(r.Context(), r.PathValue("id"))
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "artifact not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "store_error", "failed to load artifact")
+		return
+	}
+	if art.OwnerID != ident.UserID {
+		writeError(w, http.StatusForbidden, "forbidden", "only the artifact owner can delete this artifact")
+		return
+	}
+
+	if err := s.cfg.Store.DeleteArtifact(r.Context(), art.ID); err != nil {
+		writeError(w, http.StatusInternalServerError, "store_error", "failed to delete artifact")
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleAccessCheck(w http.ResponseWriter, r *http.Request) {
+	art, err := s.cfg.Store.GetArtifactByID(r.Context(), r.PathValue("id"))
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "artifact not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "store_error", "failed to load artifact")
+		return
+	}
+
+	ident, err := s.cfg.Auth.Verify(r.Context(), auth.ExtractVerifyRequest(r, art.OwnerID))
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "auth_error", "failed to verify identity")
+		return
+	}
+
+	allowed, status, reason := evaluateAccess(art, ident)
+	if !allowed {
+		writeJSON(w, status, contract.AccessCheckResponse{
+			Allowed:       false,
+			Authenticated: ident.Authenticated,
+			VisitorUserID: ident.UserID,
+			Reason:        reason,
+		})
+		return
+	}
+
+	writeJSON(w, http.StatusOK, contract.AccessCheckResponse{
+		Allowed:       true,
+		AppID:         art.ID,
+		Slug:          art.Slug,
+		Title:         art.Title,
+		URL:           s.artifactURL(art.Slug),
+		Visibility:    art.Visibility,
+		Mode:          art.Mode,
+		IsOwner:       ident.Authenticated && ident.UserID == art.OwnerID,
+		Authenticated: ident.Authenticated,
+		VisitorUserID: ident.UserID,
+	})
+}
+
+func (s *Server) handleDeployArtifact(w http.ResponseWriter, r *http.Request) {
+	ident, err := s.cfg.Auth.Verify(r.Context(), auth.ExtractVerifyRequest(r, ""))
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "auth_error", "failed to verify identity")
+		return
+	}
+	if !ident.Authenticated || ident.UserID == "" {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+
+	artifactID := r.PathValue("id")
+	art, err := s.cfg.Store.GetArtifactByID(r.Context(), artifactID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "artifact not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "store_error", "failed to load artifact")
+		return
+	}
+	if art.OwnerID != ident.UserID {
+		writeError(w, http.StatusForbidden, "forbidden", "only the artifact owner can deploy new releases")
+		return
+	}
+
+	archiveReader, cleanup, err := openDeployArchive(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_upload", err.Error())
+		return
+	}
+	defer cleanup()
+
+	updatedArt, rel, err := s.cfg.Pipeline.DeployArchive(r.Context(), art.ID, archiveReader)
+	if err != nil {
+		var valErr *release.ValidationError
+		if errors.As(err, &valErr) {
+			writeJSON(w, http.StatusUnprocessableEntity, contract.ErrorResponse{
+				Error:     valErr.Message,
+				Code:      "validation_failed",
+				ReleaseID: valErr.ReleaseID,
+				BuildLog:  valErr.BuildLog,
+			})
+			return
+		}
+		var rtErr *release.RuntimeError
+		if errors.As(err, &rtErr) {
+			writeJSON(w, http.StatusBadGateway, contract.ErrorResponse{
+				Error:     rtErr.Message,
+				Code:      "runtime_failed",
+				ReleaseID: rtErr.ReleaseID,
+				BuildLog:  rtErr.BuildLog,
+			})
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "deploy_failed", err.Error())
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, contract.DeployResponse{
+		Artifact: s.decorateArtifact(updatedArt),
+		Release:  rel,
+	})
+}
+
+func (s *Server) handleListReleases(w http.ResponseWriter, r *http.Request) {
+	ident, err := s.cfg.Auth.Verify(r.Context(), auth.ExtractVerifyRequest(r, ""))
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "auth_error", "failed to verify identity")
+		return
+	}
+	if !ident.Authenticated || ident.UserID == "" {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+
+	art, err := s.cfg.Store.GetArtifactByID(r.Context(), r.PathValue("id"))
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "artifact not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "store_error", "failed to load artifact")
+		return
+	}
+	if art.OwnerID != ident.UserID {
+		writeError(w, http.StatusForbidden, "forbidden", "only the artifact owner can inspect releases")
+		return
+	}
+
+	rels, err := s.cfg.Store.ListReleases(r.Context(), art.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "store_error", "failed to list releases")
+		return
+	}
+	if rels == nil {
+		rels = []contract.Release{}
+	}
+	writeJSON(w, http.StatusOK, contract.ListReleasesResponse{Releases: rels})
+}
+
+func openDeployArchive(r *http.Request) (io.Reader, func(), error) {
+	ct := r.Header.Get("Content-Type")
+	mediaType, _, _ := mime.ParseMediaType(ct)
+	if strings.EqualFold(mediaType, "multipart/form-data") {
+		mr, err := r.MultipartReader()
+		if err != nil {
+			return nil, func() {}, fmt.Errorf("invalid multipart upload: %w", err)
+		}
+		for {
+			part, err := mr.NextPart()
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			if err != nil {
+				return nil, func() {}, fmt.Errorf("read multipart upload: %w", err)
+			}
+			if part.FileName() != "" || part.FormName() == "archive" || part.FormName() == "file" {
+				return part, func() { _ = part.Close() }, nil
+			}
+			_ = part.Close()
+		}
+		return nil, func() {}, errors.New("multipart upload missing archive file part")
+	}
+	return r.Body, func() {}, nil
+}
+
+func (s *Server) serveArtifactSubdomain(w http.ResponseWriter, r *http.Request, slug string) {
+	// Strip all client-supplied X-Catsco-* headers immediately on ingress.
+	stripCatscoHeaders(r.Header)
+
+	art, err := s.cfg.Store.GetArtifactBySlug(r.Context(), slug)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "artifact not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "store_error", "failed to resolve artifact")
+		return
+	}
+
+	ident, err := s.cfg.Auth.Verify(r.Context(), auth.ExtractVerifyRequest(r, art.OwnerID))
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "auth_error", "failed to verify visitor identity")
+		return
+	}
+
+	allowed, status, reason := evaluateAccess(art, ident)
+	if !allowed {
+		writeError(w, status, "access_denied", reason)
+		return
+	}
+
+	if art.LiveReleaseID == "" {
+		writeError(w, http.StatusNotFound, "no_live_release", "artifact has no live release")
+		return
+	}
+
+	rel, err := s.cfg.Store.GetRelease(r.Context(), art.ID, art.LiveReleaseID)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "release_not_found", "live release not found")
+		return
+	}
+
+	// Stamp trusted platform identity headers onto the request before reaching
+	// either the static handler or the dynamic Artifact upstream.
+	stampCatscoHeaders(r.Header, art, ident)
+
+	switch rel.Mode {
+	case contract.HostingModeStatic:
+		http.FileServer(http.Dir(rel.StoragePath)).ServeHTTP(w, r)
+	case contract.HostingModeDynamic:
+		s.proxyDynamicRelease(w, r, art, rel, ident)
+	default:
+		writeError(w, http.StatusInternalServerError, "invalid_mode", "unsupported artifact hosting mode")
+	}
+}
+
+func (s *Server) proxyDynamicRelease(w http.ResponseWriter, r *http.Request, art contract.Artifact, rel contract.Release, ident auth.Identity) {
+	if s.cfg.Driver == nil {
+		writeError(w, http.StatusBadGateway, "runtime_unavailable", "dynamic runtime driver is not configured")
+		return
+	}
+	endpoint, err := s.cfg.Driver.ResolveEndpoint(r.Context(), art.ID, rel.ID)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "runtime_unavailable", "artifact runtime is unavailable")
+		return
+	}
+	target, err := url.Parse(endpoint)
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "runtime_invalid_endpoint", "invalid runtime endpoint")
+		return
+	}
+
+	proxy := &httputil.ReverseProxy{
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			pr.SetURL(target)
+			pr.SetXForwarded()
+			stripCatscoHeaders(pr.Out.Header)
+			stampCatscoHeaders(pr.Out.Header, art, ident)
+		},
+	}
+	proxy.ServeHTTP(w, r)
+}
+
+func stripCatscoHeaders(h http.Header) {
+	for k := range h {
+		if strings.HasPrefix(strings.ToLower(k), strings.ToLower(contract.HeaderPrefix)) {
+			delete(h, k)
+		}
+	}
+}
+
+func stampCatscoHeaders(h http.Header, art contract.Artifact, ident auth.Identity) {
+	h.Set(contract.HeaderArtifactID, art.ID)
+	h.Set(contract.HeaderArtifactSlug, art.Slug)
+	if ident.Authenticated && ident.UserID != "" {
+		h.Set(contract.HeaderUserID, ident.UserID)
+		if ident.DisplayName != "" {
+			h.Set(contract.HeaderUserName, ident.DisplayName)
+		}
+	}
+}
+
+func evaluateAccess(art contract.Artifact, ident auth.Identity) (allowed bool, status int, reason string) {
+	switch art.Visibility {
+	case contract.VisibilityPublic:
+		return true, http.StatusOK, ""
+	case contract.VisibilityFriends:
+		if !ident.Authenticated || ident.UserID == "" {
+			return false, http.StatusUnauthorized, "authentication required"
+		}
+		if ident.UserID == art.OwnerID || ident.IsFriend {
+			return true, http.StatusOK, ""
+		}
+		return false, http.StatusForbidden, "friends-only artifact"
+	case contract.VisibilityPrivate:
+		if !ident.Authenticated || ident.UserID == "" {
+			return false, http.StatusUnauthorized, "authentication required"
+		}
+		if ident.UserID == art.OwnerID {
+			return true, http.StatusOK, ""
+		}
+		return false, http.StatusForbidden, "private artifact"
+	default:
+		return false, http.StatusForbidden, "access denied"
+	}
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeError(w http.ResponseWriter, status int, code, msg string) {
+	writeJSON(w, status, contract.ErrorResponse{
+		Error: msg,
+		Code:  code,
+	})
+}

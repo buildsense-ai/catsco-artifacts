@@ -1,0 +1,492 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/buildsense-ai/catsco-artifacts/pkg/contract"
+	_ "modernc.org/sqlite"
+)
+
+const schemaSQL = `
+CREATE TABLE IF NOT EXISTS artifacts (
+	id TEXT PRIMARY KEY,
+	slug TEXT NOT NULL UNIQUE,
+	title TEXT NOT NULL,
+	description TEXT NOT NULL DEFAULT '',
+	owner_id TEXT NOT NULL,
+	visibility TEXT NOT NULL,
+	mode TEXT NOT NULL DEFAULT '',
+	live_release_id TEXT NOT NULL DEFAULT '',
+	always_on INTEGER NOT NULL DEFAULT 0,
+	forked_from_id TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS releases (
+	id TEXT PRIMARY KEY,
+	artifact_id TEXT NOT NULL,
+	version INTEGER NOT NULL,
+	commit_sha TEXT NOT NULL DEFAULT '',
+	mode TEXT NOT NULL,
+	status TEXT NOT NULL,
+	manifest_json TEXT NOT NULL DEFAULT '',
+	storage_path TEXT NOT NULL DEFAULT '',
+	build_log TEXT NOT NULL DEFAULT '',
+	error_message TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	FOREIGN KEY(artifact_id) REFERENCES artifacts(id) ON DELETE CASCADE,
+	UNIQUE(artifact_id, version)
+);
+
+CREATE INDEX IF NOT EXISTS idx_artifacts_owner ON artifacts(owner_id);
+CREATE INDEX IF NOT EXISTS idx_artifacts_visibility ON artifacts(visibility);
+CREATE INDEX IF NOT EXISTS idx_releases_artifact ON releases(artifact_id, version DESC);
+`
+
+// SQLiteStore implements Store using pure-Go SQLite in WAL mode.
+type SQLiteStore struct {
+	db *sql.DB
+}
+
+// OpenSQLite opens (or creates) a SQLite database at path with WAL mode enabled
+// and runs idempotent schema initialization.
+func OpenSQLite(path string) (*SQLiteStore, error) {
+	if path != ":memory:" && !strings.HasPrefix(path, "file:") {
+		if dir := filepath.Dir(path); dir != "" && dir != "." {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				return nil, fmt.Errorf("create sqlite dir: %w", err)
+			}
+		}
+	}
+
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		return nil, fmt.Errorf("open sqlite: %w", err)
+	}
+	// SQLite handles writes serially; a single connection avoids SQLITE_BUSY
+	// contention under concurrent requests while WAL allows concurrent reads.
+	db.SetMaxOpenConns(1)
+
+	pragmas := []string{
+		"PRAGMA journal_mode=WAL;",
+		"PRAGMA foreign_keys=ON;",
+		"PRAGMA busy_timeout=5000;",
+		"PRAGMA synchronous=NORMAL;",
+	}
+	for _, p := range pragmas {
+		if _, err := db.Exec(p); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("exec %q: %w", p, err)
+		}
+	}
+
+	if _, err := db.Exec(schemaSQL); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("init schema: %w", err)
+	}
+
+	return &SQLiteStore{db: db}, nil
+}
+
+// Close closes the underlying SQLite database handle.
+func (s *SQLiteStore) Close() error {
+	return s.db.Close()
+}
+
+func (s *SQLiteStore) CreateArtifact(ctx context.Context, art contract.Artifact) (contract.Artifact, error) {
+	now := time.Now().UTC()
+	if art.CreatedAt.IsZero() {
+		art.CreatedAt = now
+	}
+	if art.UpdatedAt.IsZero() {
+		art.UpdatedAt = art.CreatedAt
+	}
+
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO artifacts (
+			id, slug, title, description, owner_id, visibility, mode,
+			live_release_id, always_on, forked_from_id, created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		art.ID,
+		art.Slug,
+		art.Title,
+		art.Description,
+		art.OwnerID,
+		string(art.Visibility),
+		string(art.Mode),
+		art.LiveReleaseID,
+		boolToInt(art.AlwaysOn),
+		art.ForkedFromID,
+		art.CreatedAt.Format(time.RFC3339Nano),
+		art.UpdatedAt.Format(time.RFC3339Nano),
+	)
+	if err != nil {
+		if isUniqueConstraintError(err) {
+			return contract.Artifact{}, ErrConflict
+		}
+		return contract.Artifact{}, fmt.Errorf("insert artifact: %w", err)
+	}
+	return art, nil
+}
+
+func (s *SQLiteStore) GetArtifactByID(ctx context.Context, id string) (contract.Artifact, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, slug, title, description, owner_id, visibility, mode,
+		       live_release_id, always_on, forked_from_id, created_at, updated_at
+		FROM artifacts WHERE id = ?`, id)
+	return scanArtifact(row)
+}
+
+func (s *SQLiteStore) GetArtifactBySlug(ctx context.Context, slug string) (contract.Artifact, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, slug, title, description, owner_id, visibility, mode,
+		       live_release_id, always_on, forked_from_id, created_at, updated_at
+		FROM artifacts WHERE slug = ?`, slug)
+	return scanArtifact(row)
+}
+
+func (s *SQLiteStore) UpdateArtifact(ctx context.Context, art contract.Artifact) (contract.Artifact, error) {
+	art.UpdatedAt = time.Now().UTC()
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE artifacts
+		SET title = ?, description = ?, visibility = ?, mode = ?,
+		    live_release_id = ?, always_on = ?, updated_at = ?
+		WHERE id = ?`,
+		art.Title,
+		art.Description,
+		string(art.Visibility),
+		string(art.Mode),
+		art.LiveReleaseID,
+		boolToInt(art.AlwaysOn),
+		art.UpdatedAt.Format(time.RFC3339Nano),
+		art.ID,
+	)
+	if err != nil {
+		return contract.Artifact{}, fmt.Errorf("update artifact: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return contract.Artifact{}, ErrNotFound
+	}
+	return s.GetArtifactByID(ctx, art.ID)
+}
+
+func (s *SQLiteStore) DeleteArtifact(ctx context.Context, id string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM artifacts WHERE id = ?`, id)
+	if err != nil {
+		return fmt.Errorf("delete artifact: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *SQLiteStore) ListArtifacts(ctx context.Context, filter ListFilter) ([]contract.Artifact, error) {
+	var clauses []string
+	var args []any
+	if filter.OwnerID != "" {
+		clauses = append(clauses, "owner_id = ?")
+		args = append(args, filter.OwnerID)
+	}
+	if filter.Visibility != "" {
+		clauses = append(clauses, "visibility = ?")
+		args = append(args, string(filter.Visibility))
+	}
+
+	query := `
+		SELECT id, slug, title, description, owner_id, visibility, mode,
+		       live_release_id, always_on, forked_from_id, created_at, updated_at
+		FROM artifacts`
+	if len(clauses) > 0 {
+		query += " WHERE " + strings.Join(clauses, " AND ")
+	}
+	query += " ORDER BY created_at DESC, id ASC"
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list artifacts: %w", err)
+	}
+	defer rows.Close()
+
+	var out []contract.Artifact
+	for rows.Next() {
+		art, err := scanArtifact(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, art)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate artifacts: %w", err)
+	}
+	return out, nil
+}
+
+func (s *SQLiteStore) CreateRelease(ctx context.Context, rel contract.Release) (contract.Release, error) {
+	if rel.CreatedAt.IsZero() {
+		rel.CreatedAt = time.Now().UTC()
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return contract.Release{}, fmt.Errorf("begin tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var nextVersion int
+	if err := tx.QueryRowContext(ctx,
+		`SELECT COALESCE(MAX(version), 0) + 1 FROM releases WHERE artifact_id = ?`,
+		rel.ArtifactID,
+	).Scan(&nextVersion); err != nil {
+		return contract.Release{}, fmt.Errorf("next release version: %w", err)
+	}
+	rel.Version = nextVersion
+
+	_, err = tx.ExecContext(ctx, `
+		INSERT INTO releases (
+			id, artifact_id, version, commit_sha, mode, status,
+			manifest_json, storage_path, build_log, error_message, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		rel.ID,
+		rel.ArtifactID,
+		rel.Version,
+		rel.CommitSHA,
+		string(rel.Mode),
+		string(rel.Status),
+		rel.ManifestJSON,
+		rel.StoragePath,
+		rel.BuildLog,
+		rel.ErrorMessage,
+		rel.CreatedAt.Format(time.RFC3339Nano),
+	)
+	if err != nil {
+		return contract.Release{}, fmt.Errorf("insert release: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return contract.Release{}, fmt.Errorf("commit release: %w", err)
+	}
+	return rel, nil
+}
+
+func (s *SQLiteStore) UpdateRelease(ctx context.Context, rel contract.Release) error {
+	res, err := s.db.ExecContext(ctx, `
+		UPDATE releases
+		SET commit_sha = ?, mode = ?, status = ?, manifest_json = ?,
+		    storage_path = ?, build_log = ?, error_message = ?
+		WHERE id = ? AND artifact_id = ?`,
+		rel.CommitSHA,
+		string(rel.Mode),
+		string(rel.Status),
+		rel.ManifestJSON,
+		rel.StoragePath,
+		rel.BuildLog,
+		rel.ErrorMessage,
+		rel.ID,
+		rel.ArtifactID,
+	)
+	if err != nil {
+		return fmt.Errorf("update release: %w", err)
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *SQLiteStore) GetRelease(ctx context.Context, artifactID, releaseID string) (contract.Release, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, artifact_id, version, commit_sha, mode, status,
+		       manifest_json, storage_path, build_log, error_message, created_at
+		FROM releases WHERE artifact_id = ? AND id = ?`, artifactID, releaseID)
+	return scanRelease(row)
+}
+
+func (s *SQLiteStore) ListReleases(ctx context.Context, artifactID string) ([]contract.Release, error) {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, artifact_id, version, commit_sha, mode, status,
+		       manifest_json, storage_path, build_log, error_message, created_at
+		FROM releases WHERE artifact_id = ? ORDER BY version DESC`, artifactID)
+	if err != nil {
+		return nil, fmt.Errorf("list releases: %w", err)
+	}
+	defer rows.Close()
+
+	var out []contract.Release
+	for rows.Next() {
+		rel, err := scanRelease(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rel)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate releases: %w", err)
+	}
+	return out, nil
+}
+
+func (s *SQLiteStore) PromoteRelease(ctx context.Context, artifactID, releaseID string, mode contract.HostingMode) (contract.Artifact, contract.Release, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return contract.Artifact{}, contract.Release{}, fmt.Errorf("begin promote tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE releases SET status = ? WHERE artifact_id = ? AND status = ? AND id != ?`,
+		string(contract.ReleaseStatusSuperseded),
+		artifactID,
+		string(contract.ReleaseStatusLive),
+		releaseID,
+	); err != nil {
+		return contract.Artifact{}, contract.Release{}, fmt.Errorf("supersede old release: %w", err)
+	}
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE releases SET status = ?, mode = ? WHERE artifact_id = ? AND id = ?`,
+		string(contract.ReleaseStatusLive),
+		string(mode),
+		artifactID,
+		releaseID,
+	)
+	if err != nil {
+		return contract.Artifact{}, contract.Release{}, fmt.Errorf("mark release live: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return contract.Artifact{}, contract.Release{}, ErrNotFound
+	}
+
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	res, err = tx.ExecContext(ctx, `
+		UPDATE artifacts SET live_release_id = ?, mode = ?, updated_at = ? WHERE id = ?`,
+		releaseID,
+		string(mode),
+		now,
+		artifactID,
+	)
+	if err != nil {
+		return contract.Artifact{}, contract.Release{}, fmt.Errorf("update artifact live pointer: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return contract.Artifact{}, contract.Release{}, ErrNotFound
+	}
+
+	art, err := scanArtifact(tx.QueryRowContext(ctx, `
+		SELECT id, slug, title, description, owner_id, visibility, mode,
+		       live_release_id, always_on, forked_from_id, created_at, updated_at
+		FROM artifacts WHERE id = ?`, artifactID))
+	if err != nil {
+		return contract.Artifact{}, contract.Release{}, err
+	}
+	rel, err := scanRelease(tx.QueryRowContext(ctx, `
+		SELECT id, artifact_id, version, commit_sha, mode, status,
+		       manifest_json, storage_path, build_log, error_message, created_at
+		FROM releases WHERE artifact_id = ? AND id = ?`, artifactID, releaseID))
+	if err != nil {
+		return contract.Artifact{}, contract.Release{}, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return contract.Artifact{}, contract.Release{}, fmt.Errorf("commit promote tx: %w", err)
+	}
+	return art, rel, nil
+}
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanArtifact(row rowScanner) (contract.Artifact, error) {
+	var (
+		art       contract.Artifact
+		vis       string
+		mode      string
+		alwaysOn  int
+		createdAt string
+		updatedAt string
+	)
+	err := row.Scan(
+		&art.ID,
+		&art.Slug,
+		&art.Title,
+		&art.Description,
+		&art.OwnerID,
+		&vis,
+		&mode,
+		&art.LiveReleaseID,
+		&alwaysOn,
+		&art.ForkedFromID,
+		&createdAt,
+		&updatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return contract.Artifact{}, ErrNotFound
+		}
+		return contract.Artifact{}, fmt.Errorf("scan artifact: %w", err)
+	}
+	art.Visibility = contract.Visibility(vis)
+	art.Mode = contract.HostingMode(mode)
+	art.AlwaysOn = alwaysOn != 0
+	art.CreatedAt, _ = time.Parse(time.RFC3339Nano, createdAt)
+	art.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updatedAt)
+	return art, nil
+}
+
+func scanRelease(row rowScanner) (contract.Release, error) {
+	var (
+		rel       contract.Release
+		mode      string
+		status    string
+		createdAt string
+	)
+	err := row.Scan(
+		&rel.ID,
+		&rel.ArtifactID,
+		&rel.Version,
+		&rel.CommitSHA,
+		&mode,
+		&status,
+		&rel.ManifestJSON,
+		&rel.StoragePath,
+		&rel.BuildLog,
+		&rel.ErrorMessage,
+		&createdAt,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return contract.Release{}, ErrNotFound
+		}
+		return contract.Release{}, fmt.Errorf("scan release: %w", err)
+	}
+	rel.Mode = contract.HostingMode(mode)
+	rel.Status = contract.ReleaseStatus(status)
+	rel.CreatedAt, _ = time.Parse(time.RFC3339Nano, createdAt)
+	return rel, nil
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func isUniqueConstraintError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "unique constraint") || strings.Contains(msg, "constraint failed")
+}

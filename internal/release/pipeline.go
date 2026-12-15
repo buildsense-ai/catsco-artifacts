@@ -1,0 +1,239 @@
+package release
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"github.com/buildsense-ai/catsco-artifacts/internal/runtime"
+	"github.com/buildsense-ai/catsco-artifacts/internal/store"
+	"github.com/buildsense-ai/catsco-artifacts/pkg/contract"
+	"github.com/google/uuid"
+)
+
+// ValidationError indicates a user-fixable archive or manifest validation
+// failure. Existing live Releases remain untouched.
+type ValidationError struct {
+	Message   string
+	ReleaseID string
+	BuildLog  string
+}
+
+func (e *ValidationError) Error() string {
+	return e.Message
+}
+
+// RuntimeError indicates that starting or healthchecking a dynamic Release
+// failed. Existing live Releases remain untouched.
+type RuntimeError struct {
+	Message   string
+	ReleaseID string
+	BuildLog  string
+}
+
+func (e *RuntimeError) Error() string {
+	return e.Message
+}
+
+// SourceCommitter is an optional hook implemented by Ticket #3 (embedded Git)
+// to mirror packaged deploy uploads into an Artifact's bare Git repository.
+type SourceCommitter interface {
+	CommitReleaseDir(ctx context.Context, artifactID, releaseDir, message string) (commitSHA string, err error)
+}
+
+// Config configures the Source & Release Pipeline.
+type Config struct {
+	Store           store.Store
+	DataDir         string
+	Driver          runtime.Driver
+	Committer       SourceCommitter
+	MaxArchiveBytes int64
+}
+
+// Pipeline owns archive extraction, manifest validation, static/dynamic
+// detection, immutable release storage, and atomic promotion.
+type Pipeline struct {
+	store           store.Store
+	dataDir         string
+	driver          runtime.Driver
+	committer       SourceCommitter
+	maxArchiveBytes int64
+}
+
+// NewPipeline constructs a Pipeline.
+func NewPipeline(cfg Config) *Pipeline {
+	maxBytes := cfg.MaxArchiveBytes
+	if maxBytes <= 0 {
+		maxBytes = 64 << 20 // 64 MiB default
+	}
+	return &Pipeline{
+		store:           cfg.Store,
+		dataDir:         cfg.DataDir,
+		driver:          cfg.Driver,
+		committer:       cfg.Committer,
+		maxArchiveBytes: maxBytes,
+	}
+}
+
+// DeployArchive unpacks an uploaded .tar.gz or .zip archive into an immutable
+// Release directory, infers static vs. dynamic mode from artifact.json,
+// validates requirements, optionally starts a dynamic runtime, and atomically
+// promotes the Release on success.
+func (p *Pipeline) DeployArchive(ctx context.Context, artifactID string, r io.Reader) (contract.Artifact, contract.Release, error) {
+	art, err := p.store.GetArtifactByID(ctx, artifactID)
+	if err != nil {
+		return contract.Artifact{}, contract.Release{}, err
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(r, p.maxArchiveBytes+1))
+	if err != nil {
+		return contract.Artifact{}, contract.Release{}, fmt.Errorf("read deploy archive: %w", err)
+	}
+	if int64(len(raw)) > p.maxArchiveBytes {
+		return contract.Artifact{}, contract.Release{}, &ValidationError{
+			Message: fmt.Sprintf("deploy archive exceeds maximum size of %d bytes", p.maxArchiveBytes),
+		}
+	}
+
+	releaseID := "rel_" + uuid.NewString()
+	releaseDir := filepath.Join(p.dataDir, "releases", art.ID, releaseID)
+
+	rel, err := p.store.CreateRelease(ctx, contract.Release{
+		ID:          releaseID,
+		ArtifactID:  art.ID,
+		Mode:        contract.HostingModeStatic,
+		Status:      contract.ReleaseStatusBuilding,
+		StoragePath: releaseDir,
+	})
+	if err != nil {
+		return contract.Artifact{}, contract.Release{}, err
+	}
+
+	failValidation := func(msg string) (contract.Artifact, contract.Release, error) {
+		rel.Status = contract.ReleaseStatusFailed
+		rel.ErrorMessage = msg
+		rel.BuildLog = appendLog(rel.BuildLog, "validation failed: "+msg)
+		_ = p.store.UpdateRelease(ctx, rel)
+		return contract.Artifact{}, rel, &ValidationError{
+			Message:   msg,
+			ReleaseID: rel.ID,
+			BuildLog:  rel.BuildLog,
+		}
+	}
+
+	if err := extractArchive(raw, releaseDir); err != nil {
+		return failValidation(err.Error())
+	}
+
+	manifest, manifestRaw, err := loadManifest(releaseDir)
+	if err != nil {
+		return failValidation(err.Error())
+	}
+	rel.ManifestJSON = manifestRaw
+	rel.Mode = manifest.Mode()
+
+	if p.committer != nil {
+		sha, commitErr := p.committer.CommitReleaseDir(ctx, art.ID, releaseDir, fmt.Sprintf("deploy release %d (%s)", rel.Version, rel.ID))
+		if commitErr != nil {
+			rel.Status = contract.ReleaseStatusFailed
+			rel.ErrorMessage = commitErr.Error()
+			rel.BuildLog = appendLog(rel.BuildLog, "git commit failed: "+commitErr.Error())
+			_ = p.store.UpdateRelease(ctx, rel)
+			return contract.Artifact{}, rel, commitErr
+		}
+		rel.CommitSHA = sha
+	}
+
+	switch rel.Mode {
+	case contract.HostingModeStatic:
+		indexPath := filepath.Join(releaseDir, "index.html")
+		info, statErr := os.Stat(indexPath)
+		if statErr != nil || info.IsDir() {
+			return failValidation("invalid manifest: static Artifact requires index.html at the archive root when \"start\" is omitted in artifact.json; add index.html for a static Artifact or set \"start\" in artifact.json for a dynamic Artifact")
+		}
+		rel.BuildLog = appendLog(rel.BuildLog, "detected static Artifact (no start command, index.html verified)")
+
+	case contract.HostingModeDynamic:
+		if p.driver == nil {
+			msg := "dynamic Artifact requires a configured RuntimeDriver, but none is enabled on this server"
+			rel.Status = contract.ReleaseStatusFailed
+			rel.ErrorMessage = msg
+			rel.BuildLog = appendLog(rel.BuildLog, msg)
+			_ = p.store.UpdateRelease(ctx, rel)
+			return contract.Artifact{}, rel, &RuntimeError{
+				Message:   msg,
+				ReleaseID: rel.ID,
+				BuildLog:  rel.BuildLog,
+			}
+		}
+
+		dataDir := filepath.Join(p.dataDir, "volumes", art.ID)
+		if err := os.MkdirAll(dataDir, 0o755); err != nil {
+			return contract.Artifact{}, rel, fmt.Errorf("prepare persistent data dir: %w", err)
+		}
+
+		inst, startErr := p.driver.Start(ctx, runtime.StartSpec{
+			ArtifactID: art.ID,
+			Slug:       art.Slug,
+			ReleaseID:  rel.ID,
+			SourceDir:  releaseDir,
+			DataDir:    dataDir,
+			Manifest:   manifest,
+		})
+		if inst.BuildLog != "" {
+			rel.BuildLog = appendLog(rel.BuildLog, inst.BuildLog)
+		}
+		if startErr != nil {
+			rel.Status = contract.ReleaseStatusFailed
+			rel.ErrorMessage = startErr.Error()
+			rel.BuildLog = appendLog(rel.BuildLog, "runtime start failed: "+startErr.Error())
+			_ = p.store.UpdateRelease(ctx, rel)
+			return contract.Artifact{}, rel, &RuntimeError{
+				Message:   startErr.Error(),
+				ReleaseID: rel.ID,
+				BuildLog:  rel.BuildLog,
+			}
+		}
+	}
+
+	if err := p.store.UpdateRelease(ctx, rel); err != nil {
+		return contract.Artifact{}, rel, err
+	}
+
+	updatedArt, liveRel, err := p.store.PromoteRelease(ctx, art.ID, rel.ID, rel.Mode)
+	if err != nil {
+		return contract.Artifact{}, rel, err
+	}
+	return updatedArt, liveRel, nil
+}
+
+func loadManifest(releaseDir string) (contract.Manifest, string, error) {
+	manifestPath := filepath.Join(releaseDir, "artifact.json")
+	data, err := os.ReadFile(manifestPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return contract.Manifest{}, "", nil
+		}
+		return contract.Manifest{}, "", fmt.Errorf("read artifact.json: %w", err)
+	}
+	m, err := contract.ParseManifest(data)
+	if err != nil {
+		return contract.Manifest{}, "", err
+	}
+	return m, strings.TrimSpace(string(data)), nil
+}
+
+func appendLog(existing, line string) string {
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return existing
+	}
+	if existing == "" {
+		return line
+	}
+	return existing + "\n" + line
+}
