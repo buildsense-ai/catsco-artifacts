@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/buildsense-ai/catsco-artifacts/internal/runtime"
+	"github.com/buildsense-ai/catsco-artifacts/internal/scheduler"
 	"github.com/buildsense-ai/catsco-artifacts/internal/store"
 	"github.com/buildsense-ai/catsco-artifacts/pkg/contract"
 	"github.com/google/uuid"
@@ -47,23 +48,25 @@ type SourceCommitter interface {
 
 // Config configures the Source & Release Pipeline.
 type Config struct {
-	Store           store.Store
-	DataDir         string
-	Driver          runtime.Driver
-	Committer       SourceCommitter
-	MaxArchiveBytes int64
-	PlatformAPIURL  string
+	Store              store.Store
+	DataDir            string
+	Driver             runtime.Driver
+	Committer          SourceCommitter
+	MaxArchiveBytes    int64
+	PlatformAPIURL     string
+	PlatformURLBuilder func(artifactID string) (apiURL, token string)
 }
 
 // Pipeline owns archive extraction, manifest validation, static/dynamic
 // detection, immutable release storage, and atomic promotion.
 type Pipeline struct {
-	store           store.Store
-	dataDir         string
-	driver          runtime.Driver
-	committer       SourceCommitter
-	maxArchiveBytes int64
-	platformAPIURL  string
+	store              store.Store
+	dataDir            string
+	driver             runtime.Driver
+	committer          SourceCommitter
+	maxArchiveBytes    int64
+	platformAPIURL     string
+	platformURLBuilder func(artifactID string) (apiURL, token string)
 }
 
 // NewPipeline constructs a Pipeline.
@@ -73,13 +76,23 @@ func NewPipeline(cfg Config) *Pipeline {
 		maxBytes = 64 << 20 // 64 MiB default
 	}
 	return &Pipeline{
-		store:           cfg.Store,
-		dataDir:         cfg.DataDir,
-		driver:          cfg.Driver,
-		committer:       cfg.Committer,
-		maxArchiveBytes: maxBytes,
-		platformAPIURL:  strings.TrimSpace(cfg.PlatformAPIURL),
+		store:              cfg.Store,
+		dataDir:            cfg.DataDir,
+		driver:             cfg.Driver,
+		committer:          cfg.Committer,
+		maxArchiveBytes:    maxBytes,
+		platformAPIURL:     strings.TrimSpace(cfg.PlatformAPIURL),
+		platformURLBuilder: cfg.PlatformURLBuilder,
 	}
+}
+
+func (p *Pipeline) resolvePlatformAuth(artifactID string) (apiURL, token string) {
+	if p.platformURLBuilder != nil {
+		if u, t := p.platformURLBuilder(artifactID); strings.TrimSpace(u) != "" || strings.TrimSpace(t) != "" {
+			return strings.TrimSpace(u), strings.TrimSpace(t)
+		}
+	}
+	return p.platformAPIURL, ""
 }
 
 // DeployArchive unpacks an uploaded .tar.gz or .zip archive into an immutable
@@ -159,6 +172,15 @@ func (p *Pipeline) runRelease(
 	if err != nil {
 		return failValidation(err.Error())
 	}
+	for i, sched := range manifest.Schedules {
+		if _, _, _, _, schedErr := scheduler.ValidateScheduleSpec(sched); schedErr != nil {
+			label := strings.TrimSpace(sched.Name)
+			if label == "" {
+				label = fmt.Sprintf("#%d", i)
+			}
+			return failValidation(fmt.Sprintf("invalid schedule %q in artifact.json: %v", label, schedErr))
+		}
+	}
 	rel.ManifestJSON = manifestRaw
 	rel.Mode = manifest.Mode()
 
@@ -190,15 +212,17 @@ func (p *Pipeline) runRelease(
 			return contract.Artifact{}, rel, fmt.Errorf("prepare persistent data dir: %w", err)
 		}
 
+		platformURL, platformToken := p.resolvePlatformAuth(art.ID)
 		inst, startErr := p.driver.Start(ctx, runtime.StartSpec{
-			ArtifactID:     art.ID,
-			Slug:           art.Slug,
-			ReleaseID:      rel.ID,
-			SourceDir:      releaseDir,
-			DataDir:        dataDir,
-			Manifest:       manifest,
-			AlwaysOn:       art.AlwaysOn,
-			PlatformAPIURL: p.platformAPIURL,
+			ArtifactID:       art.ID,
+			Slug:             art.Slug,
+			ReleaseID:        rel.ID,
+			SourceDir:        releaseDir,
+			DataDir:          dataDir,
+			Manifest:         manifest,
+			AlwaysOn:         art.AlwaysOn,
+			PlatformAPIURL:   platformURL,
+			PlatformAPIToken: platformToken,
 		})
 		if inst.BuildLog != "" {
 			rel.BuildLog = appendLog(rel.BuildLog, inst.BuildLog)
@@ -319,15 +343,17 @@ func (p *Pipeline) Rollback(ctx context.Context, artifactID, targetReleaseID str
 			if err := os.MkdirAll(dataDir, 0o755); err != nil {
 				return contract.Artifact{}, target, fmt.Errorf("prepare persistent data dir: %w", err)
 			}
+			platformURL, platformToken := p.resolvePlatformAuth(art.ID)
 			inst, startErr := p.driver.Start(ctx, runtime.StartSpec{
-				ArtifactID:     art.ID,
-				Slug:           art.Slug,
-				ReleaseID:      target.ID,
-				SourceDir:      target.StoragePath,
-				DataDir:        dataDir,
-				Manifest:       manifest,
-				AlwaysOn:       art.AlwaysOn,
-				PlatformAPIURL: p.platformAPIURL,
+				ArtifactID:       art.ID,
+				Slug:             art.Slug,
+				ReleaseID:        target.ID,
+				SourceDir:        target.StoragePath,
+				DataDir:          dataDir,
+				Manifest:         manifest,
+				AlwaysOn:         art.AlwaysOn,
+				PlatformAPIURL:   platformURL,
+				PlatformAPIToken: platformToken,
 			})
 			if startErr != nil {
 				return contract.Artifact{}, target, &RuntimeError{

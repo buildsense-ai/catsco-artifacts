@@ -558,9 +558,11 @@ func (d *DockerBackend) buildRunArgs(containerName, internalNet, imageID string,
 	}
 
 	platformPath := d.platformPath
-	if platformPath == "" && strings.TrimSpace(spec.PlatformAPIURL) != "" {
+	if strings.TrimSpace(spec.PlatformAPIURL) != "" {
 		if u, err := url.Parse(strings.TrimSpace(spec.PlatformAPIURL)); err == nil {
-			platformPath = strings.TrimRight(u.Path, "/")
+			if p := strings.TrimRight(u.Path, "/"); p != "" {
+				platformPath = p
+			}
 		}
 	}
 	inContainerPlatformURL := fmt.Sprintf("http://%s:%d%s", gatewayAlias, gatewayPlatformPort, platformPath)
@@ -597,6 +599,9 @@ func (d *DockerBackend) buildRunArgs(containerName, internalNet, imageID string,
 		"-e", "NODE_USE_ENV_PROXY=1",
 	}
 
+	if tok := strings.TrimSpace(spec.PlatformAPIToken); tok != "" {
+		args = append(args, "-e", "PLATFORM_API_TOKEN="+tok)
+	}
 	if size := strings.TrimSpace(d.cfg.StorageOptSize); size != "" {
 		args = append(args, "--storage-opt", "size="+size)
 	}

@@ -161,6 +161,36 @@ func TestDockerBuildRunArgsIncludesCapsEnvAndDataMount(t *testing.T) {
 	}
 }
 
+func TestDockerBuildRunArgsHonorsPerArtifactPlatformURLAndToken(t *testing.T) {
+	b := NewDockerBackend(DockerConfig{
+		PlatformAPIURL: "http://127.0.0.1:8080",
+	})
+	dataDir := t.TempDir()
+	args, err := b.buildRunArgs(
+		"catsco-art-demo-rel2",
+		"catsco-internal-test",
+		"catsco-release:rel2",
+		StartSpec{
+			ArtifactID:       "art_123",
+			Slug:             "demo",
+			ReleaseID:        "rel_2",
+			DataDir:          dataDir,
+			Manifest:         contract.Manifest{Start: "node app.js", Port: 8080},
+			PlatformAPIURL:   "http://127.0.0.1:8080/v1/platform/art_123/deadbeef",
+			PlatformAPIToken: "art_123.deadbeef",
+		},
+	)
+	if err != nil {
+		t.Fatalf("buildRunArgs: %v", err)
+	}
+	if !slices.Contains(args, "PLATFORM_API_URL=http://catsco-gateway:3129/v1/platform/art_123/deadbeef") {
+		t.Fatalf("expected per-artifact PLATFORM_API_URL in args: %v", args)
+	}
+	if !slices.Contains(args, "PLATFORM_API_TOKEN=art_123.deadbeef") {
+		t.Fatalf("expected PLATFORM_API_TOKEN in args: %v", args)
+	}
+}
+
 func TestLocalForwarderTunnelsHTTPThroughConnectGateway(t *testing.T) {
 	// Simulated Artifact HTTP server sitting behind the gateway.
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
