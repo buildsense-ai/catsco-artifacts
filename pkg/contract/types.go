@@ -16,6 +16,7 @@ const (
 	HeaderUserName     = "X-Catsco-User-Name"
 	HeaderArtifactID   = "X-Catsco-Artifact-Id"
 	HeaderArtifactSlug = "X-Catsco-Artifact-Slug"
+	HeaderScheduleName = "X-Catsco-Schedule-Name"
 )
 
 // Visibility defines who may open or discover an Artifact.
@@ -264,8 +265,10 @@ type ReleaseLogsResponse struct {
 
 // ErrorResponse is the canonical error payload returned by the HTTP API.
 type ErrorResponse struct {
-	Error     string `json:"error"`
-	Code      string `json:"code,omitempty"`
-	ReleaseID string `json:"release_id,omitempty"`
-	BuildLog  string `json:"build_log,omitempty"`
+	Error             string `json:"error"`
+	Code              string `json:"code,omitempty"`
+	ReleaseID         string `json:"release_id,omitempty"`
+	BuildLog          string `json:"build_log,omitempty"`
+	GrantURL          string `json:"grant_url,omitempty"`
+	RetryAfterSeconds int    `json:"retry_after_seconds,omitempty"`
 }

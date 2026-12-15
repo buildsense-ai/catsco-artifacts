@@ -41,14 +41,15 @@ type InstanceStatus struct {
 // StartSpec describes everything a RuntimeDriver needs to build, start, and
 // healthcheck a dynamic Release.
 type StartSpec struct {
-	ArtifactID     string
-	Slug           string
-	ReleaseID      string
-	SourceDir      string
-	DataDir        string
-	Manifest       contract.Manifest
-	AlwaysOn       bool
-	PlatformAPIURL string
+	ArtifactID       string
+	Slug             string
+	ReleaseID        string
+	SourceDir        string
+	DataDir          string
+	Manifest         contract.Manifest
+	AlwaysOn         bool
+	PlatformAPIURL   string
+	PlatformAPIToken string
 }
 
 // Instance represents a started dynamic Release reachable at Endpoint.

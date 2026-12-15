@@ -49,16 +49,64 @@ CREATE TABLE IF NOT EXISTS releases (
 CREATE INDEX IF NOT EXISTS idx_artifacts_owner ON artifacts(owner_id);
 CREATE INDEX IF NOT EXISTS idx_artifacts_visibility ON artifacts(visibility);
 CREATE INDEX IF NOT EXISTS idx_releases_artifact ON releases(artifact_id, version DESC);
+
+CREATE TABLE IF NOT EXISTS session_grants (
+	id TEXT PRIMARY KEY,
+	artifact_id TEXT NOT NULL,
+	user_id TEXT NOT NULL,
+	grant_token_enc TEXT NOT NULL,
+	status TEXT NOT NULL DEFAULT 'active',
+	target_session_id TEXT NOT NULL DEFAULT '',
+	harness_label TEXT NOT NULL DEFAULT '',
+	allow_create_session INTEGER NOT NULL DEFAULT 1,
+	burst_limit INTEGER NOT NULL DEFAULT 5,
+	hourly_limit INTEGER NOT NULL DEFAULT 60,
+	daily_limit INTEGER NOT NULL DEFAULT 300,
+	created_at TEXT NOT NULL,
+	updated_at TEXT NOT NULL,
+	FOREIGN KEY(artifact_id) REFERENCES artifacts(id) ON DELETE CASCADE,
+	UNIQUE(artifact_id, user_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_session_grants_user ON session_grants(user_id);
+CREATE INDEX IF NOT EXISTS idx_session_grants_artifact ON session_grants(artifact_id);
+
+CREATE TABLE IF NOT EXISTS grant_injections (
+	id INTEGER PRIMARY KEY AUTOINCREMENT,
+	grant_id TEXT NOT NULL,
+	artifact_id TEXT NOT NULL,
+	user_id TEXT NOT NULL,
+	operation TEXT NOT NULL,
+	idempotency_key TEXT NOT NULL DEFAULT '',
+	response_json TEXT NOT NULL DEFAULT '',
+	created_at TEXT NOT NULL,
+	FOREIGN KEY(grant_id) REFERENCES session_grants(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_grant_injections_grant_time ON grant_injections(grant_id, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_grant_injections_idem ON grant_injections(grant_id, operation, idempotency_key) WHERE idempotency_key != '';
 `
 
 // SQLiteStore implements Store using pure-Go SQLite in WAL mode.
 type SQLiteStore struct {
-	db *sql.DB
+	db     *sql.DB
+	cipher *tokenCipher
 }
 
-// OpenSQLite opens (or creates) a SQLite database at path with WAL mode enabled
-// and runs idempotent schema initialization.
+// OpenSQLite opens (or creates) a SQLite database at path with WAL mode enabled,
+// using the default development encryption key for Session Grant tokens.
 func OpenSQLite(path string) (*SQLiteStore, error) {
+	return OpenSQLiteWithOptions(path, Options{})
+}
+
+// OpenSQLiteWithOptions opens (or creates) a SQLite database at path with WAL
+// mode enabled, configured grant encryption key, and idempotent schema setup.
+func OpenSQLiteWithOptions(path string, opts Options) (*SQLiteStore, error) {
+	cipher, err := newTokenCipher(opts.EncryptionKey)
+	if err != nil {
+		return nil, err
+	}
+
 	if path != ":memory:" && !strings.HasPrefix(path, "file:") {
 		if dir := filepath.Dir(path); dir != "" && dir != "." {
 			if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -93,7 +141,7 @@ func OpenSQLite(path string) (*SQLiteStore, error) {
 		return nil, fmt.Errorf("init schema: %w", err)
 	}
 
-	return &SQLiteStore{db: db}, nil
+	return &SQLiteStore{db: db, cipher: cipher}, nil
 }
 
 // Close closes the underlying SQLite database handle.
@@ -401,6 +449,341 @@ func (s *SQLiteStore) PromoteRelease(ctx context.Context, artifactID, releaseID 
 		return contract.Artifact{}, contract.Release{}, fmt.Errorf("commit promote tx: %w", err)
 	}
 	return art, rel, nil
+}
+
+func (s *SQLiteStore) UpsertSessionGrant(ctx context.Context, rec SessionGrantRecord) (SessionGrantRecord, bool, error) {
+	encToken, err := s.cipher.Encrypt(rec.GrantToken)
+	if err != nil {
+		return SessionGrantRecord{}, false, err
+	}
+	now := time.Now().UTC()
+	if rec.Grant.CreatedAt.IsZero() {
+		rec.Grant.CreatedAt = now
+	}
+	rec.Grant.UpdatedAt = now
+	if rec.Grant.Status == "" {
+		rec.Grant.Status = contract.GrantStatusActive
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return SessionGrantRecord{}, false, fmt.Errorf("begin upsert grant tx: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var existingID string
+	err = tx.QueryRowContext(ctx,
+		`SELECT id FROM session_grants WHERE artifact_id = ? AND user_id = ?`,
+		rec.Grant.ArtifactID, rec.Grant.UserID,
+	).Scan(&existingID)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return SessionGrantRecord{}, false, fmt.Errorf("lookup existing session grant: %w", err)
+	}
+
+	created := errors.Is(err, sql.ErrNoRows)
+	if created {
+		_, err = tx.ExecContext(ctx, `
+			INSERT INTO session_grants (
+				id, artifact_id, user_id, grant_token_enc, status,
+				target_session_id, harness_label, allow_create_session,
+				burst_limit, hourly_limit, daily_limit, created_at, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			rec.Grant.ID,
+			rec.Grant.ArtifactID,
+			rec.Grant.UserID,
+			encToken,
+			string(rec.Grant.Status),
+			rec.Grant.TargetSessionID,
+			rec.Grant.HarnessLabel,
+			boolToInt(rec.Grant.AllowCreateSession),
+			rec.Grant.BurstLimit,
+			rec.Grant.HourlyLimit,
+			rec.Grant.DailyLimit,
+			rec.Grant.CreatedAt.Format(time.RFC3339Nano),
+			rec.Grant.UpdatedAt.Format(time.RFC3339Nano),
+		)
+		if err != nil {
+			return SessionGrantRecord{}, false, fmt.Errorf("insert session grant: %w", err)
+		}
+		existingID = rec.Grant.ID
+	} else {
+		_, err = tx.ExecContext(ctx, `
+			UPDATE session_grants
+			SET grant_token_enc = ?, status = ?, target_session_id = ?, harness_label = ?,
+			    allow_create_session = ?, burst_limit = ?, hourly_limit = ?, daily_limit = ?, updated_at = ?
+			WHERE id = ?`,
+			encToken,
+			string(rec.Grant.Status),
+			rec.Grant.TargetSessionID,
+			rec.Grant.HarnessLabel,
+			boolToInt(rec.Grant.AllowCreateSession),
+			rec.Grant.BurstLimit,
+			rec.Grant.HourlyLimit,
+			rec.Grant.DailyLimit,
+			rec.Grant.UpdatedAt.Format(time.RFC3339Nano),
+			existingID,
+		)
+		if err != nil {
+			return SessionGrantRecord{}, false, fmt.Errorf("update existing session grant: %w", err)
+		}
+	}
+
+	out, err := s.scanSessionGrant(tx.QueryRowContext(ctx, `
+		SELECT id, artifact_id, user_id, grant_token_enc, status,
+		       target_session_id, harness_label, allow_create_session,
+		       burst_limit, hourly_limit, daily_limit, created_at, updated_at
+		FROM session_grants WHERE id = ?`, existingID))
+	if err != nil {
+		return SessionGrantRecord{}, false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return SessionGrantRecord{}, false, fmt.Errorf("commit upsert grant tx: %w", err)
+	}
+	return out, created, nil
+}
+
+func (s *SQLiteStore) GetSessionGrantByID(ctx context.Context, grantID string) (SessionGrantRecord, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, artifact_id, user_id, grant_token_enc, status,
+		       target_session_id, harness_label, allow_create_session,
+		       burst_limit, hourly_limit, daily_limit, created_at, updated_at
+		FROM session_grants WHERE id = ?`, grantID)
+	return s.scanSessionGrant(row)
+}
+
+func (s *SQLiteStore) GetSessionGrantByArtifactAndUser(ctx context.Context, artifactID, userID string) (SessionGrantRecord, error) {
+	row := s.db.QueryRowContext(ctx, `
+		SELECT id, artifact_id, user_id, grant_token_enc, status,
+		       target_session_id, harness_label, allow_create_session,
+		       burst_limit, hourly_limit, daily_limit, created_at, updated_at
+		FROM session_grants WHERE artifact_id = ? AND user_id = ?`, artifactID, userID)
+	return s.scanSessionGrant(row)
+}
+
+func (s *SQLiteStore) ListSessionGrants(ctx context.Context, filter GrantFilter) ([]SessionGrantRecord, error) {
+	var clauses []string
+	var args []any
+	if filter.ArtifactID != "" {
+		clauses = append(clauses, "artifact_id = ?")
+		args = append(args, filter.ArtifactID)
+	}
+	if filter.UserID != "" {
+		clauses = append(clauses, "user_id = ?")
+		args = append(args, filter.UserID)
+	}
+
+	query := `
+		SELECT id, artifact_id, user_id, grant_token_enc, status,
+		       target_session_id, harness_label, allow_create_session,
+		       burst_limit, hourly_limit, daily_limit, created_at, updated_at
+		FROM session_grants`
+	if len(clauses) > 0 {
+		query += " WHERE " + strings.Join(clauses, " AND ")
+	}
+	query += " ORDER BY created_at DESC, id ASC"
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list session grants: %w", err)
+	}
+	defer rows.Close()
+
+	var out []SessionGrantRecord
+	for rows.Next() {
+		rec, err := s.scanSessionGrant(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rec)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate session grants: %w", err)
+	}
+	return out, nil
+}
+
+func (s *SQLiteStore) UpdateSessionGrant(ctx context.Context, rec SessionGrantRecord) (SessionGrantRecord, error) {
+	rec.Grant.UpdatedAt = time.Now().UTC()
+	var (
+		res sql.Result
+		err error
+	)
+	if rec.GrantToken != "" {
+		encToken, encErr := s.cipher.Encrypt(rec.GrantToken)
+		if encErr != nil {
+			return SessionGrantRecord{}, encErr
+		}
+		res, err = s.db.ExecContext(ctx, `
+			UPDATE session_grants
+			SET grant_token_enc = ?, status = ?, target_session_id = ?, harness_label = ?,
+			    allow_create_session = ?, burst_limit = ?, hourly_limit = ?, daily_limit = ?, updated_at = ?
+			WHERE id = ?`,
+			encToken,
+			string(rec.Grant.Status),
+			rec.Grant.TargetSessionID,
+			rec.Grant.HarnessLabel,
+			boolToInt(rec.Grant.AllowCreateSession),
+			rec.Grant.BurstLimit,
+			rec.Grant.HourlyLimit,
+			rec.Grant.DailyLimit,
+			rec.Grant.UpdatedAt.Format(time.RFC3339Nano),
+			rec.Grant.ID,
+		)
+	} else {
+		res, err = s.db.ExecContext(ctx, `
+			UPDATE session_grants
+			SET status = ?, target_session_id = ?, harness_label = ?,
+			    allow_create_session = ?, burst_limit = ?, hourly_limit = ?, daily_limit = ?, updated_at = ?
+			WHERE id = ?`,
+			string(rec.Grant.Status),
+			rec.Grant.TargetSessionID,
+			rec.Grant.HarnessLabel,
+			boolToInt(rec.Grant.AllowCreateSession),
+			rec.Grant.BurstLimit,
+			rec.Grant.HourlyLimit,
+			rec.Grant.DailyLimit,
+			rec.Grant.UpdatedAt.Format(time.RFC3339Nano),
+			rec.Grant.ID,
+		)
+	}
+	if err != nil {
+		return SessionGrantRecord{}, fmt.Errorf("update session grant: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return SessionGrantRecord{}, ErrNotFound
+	}
+	return s.GetSessionGrantByID(ctx, rec.Grant.ID)
+}
+
+func (s *SQLiteStore) DeleteSessionGrant(ctx context.Context, grantID string) error {
+	res, err := s.db.ExecContext(ctx, `DELETE FROM session_grants WHERE id = ?`, grantID)
+	if err != nil {
+		return fmt.Errorf("delete session grant: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *SQLiteStore) GetGrantInjectionByIdempotencyKey(ctx context.Context, grantID, operation, idempotencyKey string) (GrantInjection, error) {
+	var (
+		inj       GrantInjection
+		createdAt string
+	)
+	err := s.db.QueryRowContext(ctx, `
+		SELECT grant_id, artifact_id, user_id, operation, idempotency_key, response_json, created_at
+		FROM grant_injections
+		WHERE grant_id = ? AND operation = ? AND idempotency_key = ?`,
+		grantID, operation, idempotencyKey,
+	).Scan(
+		&inj.GrantID,
+		&inj.ArtifactID,
+		&inj.UserID,
+		&inj.Operation,
+		&inj.IdempotencyKey,
+		&inj.ResponseJSON,
+		&createdAt,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return GrantInjection{}, ErrNotFound
+		}
+		return GrantInjection{}, fmt.Errorf("get idempotent grant injection: %w", err)
+	}
+	inj.CreatedAt, _ = time.Parse(time.RFC3339Nano, createdAt)
+	return inj, nil
+}
+
+const fixedRFC3339NanoUTC = "2006-01-02T15:04:05.000000000Z"
+
+func (s *SQLiteStore) RecordGrantInjection(ctx context.Context, inj GrantInjection) error {
+	if inj.CreatedAt.IsZero() {
+		inj.CreatedAt = time.Now().UTC()
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO grant_injections (
+			grant_id, artifact_id, user_id, operation, idempotency_key, response_json, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+		inj.GrantID,
+		inj.ArtifactID,
+		inj.UserID,
+		inj.Operation,
+		inj.IdempotencyKey,
+		inj.ResponseJSON,
+		inj.CreatedAt.UTC().Format(fixedRFC3339NanoUTC),
+	)
+	if err != nil {
+		if isUniqueConstraintError(err) {
+			return ErrConflict
+		}
+		return fmt.Errorf("record grant injection: %w", err)
+	}
+	return nil
+}
+
+func (s *SQLiteStore) CountGrantInjectionsSince(ctx context.Context, grantID string, since time.Time) (int, time.Time, error) {
+	var (
+		count     int
+		oldestRaw sql.NullString
+	)
+	err := s.db.QueryRowContext(ctx, `
+		SELECT COUNT(*), MIN(created_at)
+		FROM grant_injections
+		WHERE grant_id = ? AND created_at >= ?`,
+		grantID,
+		since.UTC().Format(fixedRFC3339NanoUTC),
+	).Scan(&count, &oldestRaw)
+	if err != nil {
+		return 0, time.Time{}, fmt.Errorf("count grant injections: %w", err)
+	}
+	var oldest time.Time
+	if oldestRaw.Valid && oldestRaw.String != "" {
+		oldest, _ = time.Parse(time.RFC3339Nano, oldestRaw.String)
+	}
+	return count, oldest, nil
+}
+
+func (s *SQLiteStore) scanSessionGrant(row rowScanner) (SessionGrantRecord, error) {
+	var (
+		rec         SessionGrantRecord
+		encToken    string
+		status      string
+		allowCreate int
+		createdAt   string
+		updatedAt   string
+	)
+	err := row.Scan(
+		&rec.Grant.ID,
+		&rec.Grant.ArtifactID,
+		&rec.Grant.UserID,
+		&encToken,
+		&status,
+		&rec.Grant.TargetSessionID,
+		&rec.Grant.HarnessLabel,
+		&allowCreate,
+		&rec.Grant.BurstLimit,
+		&rec.Grant.HourlyLimit,
+		&rec.Grant.DailyLimit,
+		&createdAt,
+		&updatedAt,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return SessionGrantRecord{}, ErrNotFound
+		}
+		return SessionGrantRecord{}, fmt.Errorf("scan session grant: %w", err)
+	}
+	plainToken, err := s.cipher.Decrypt(encToken)
+	if err != nil {
+		return SessionGrantRecord{}, err
+	}
+	rec.GrantToken = plainToken
+	rec.Grant.Status = contract.GrantStatus(status)
+	rec.Grant.AllowCreateSession = allowCreate != 0
+	rec.Grant.CreatedAt, _ = time.Parse(time.RFC3339Nano, createdAt)
+	rec.Grant.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updatedAt)
+	return rec, nil
 }
 
 type rowScanner interface {

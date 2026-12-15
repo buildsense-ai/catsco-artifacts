@@ -13,7 +13,9 @@ import (
 	"strings"
 
 	"github.com/buildsense-ai/catsco-artifacts/internal/auth"
+	"github.com/buildsense-ai/catsco-artifacts/internal/chathub"
 	"github.com/buildsense-ai/catsco-artifacts/internal/gitrepo"
+	"github.com/buildsense-ai/catsco-artifacts/internal/grants"
 	"github.com/buildsense-ai/catsco-artifacts/internal/release"
 	"github.com/buildsense-ai/catsco-artifacts/internal/runtime"
 	"github.com/buildsense-ai/catsco-artifacts/internal/store"
@@ -28,6 +30,8 @@ type Config struct {
 	Pipeline      *release.Pipeline
 	Driver        runtime.Driver
 	Git           *gitrepo.Manager
+	Grants        *grants.Service
+	DevInbox      *chathub.DevInboxClient
 	Domain        string // e.g. "localhost" or "catsco.ai" -> <slug>.artifact.<domain>
 	Scheme        string // "http" or "https"
 	PublicBaseURL string // optional base URL for control-plane / Git Smart HTTP URLs
@@ -36,6 +40,7 @@ type Config struct {
 // Server serves both the control-plane API and <slug>.artifact.<domain> subdomain traffic.
 type Server struct {
 	cfg             Config
+	grants          *grants.Service
 	subdomainSuffix string
 	api             *http.ServeMux
 }
@@ -50,8 +55,21 @@ func New(cfg Config) *Server {
 		cfg.Scheme = "https"
 	}
 
+	grantSvc := cfg.Grants
+	if grantSvc == nil && cfg.Store != nil {
+		var hub chathub.Client
+		if cfg.DevInbox != nil {
+			hub = cfg.DevInbox
+		}
+		grantSvc = grants.NewService(grants.Config{
+			Store:   cfg.Store,
+			ChatHub: hub,
+		})
+	}
+
 	s := &Server{
 		cfg:             cfg,
+		grants:          grantSvc,
 		subdomainSuffix: ".artifact." + cfg.Domain,
 		api:             http.NewServeMux(),
 	}
@@ -74,6 +92,7 @@ func (s *Server) registerRoutes() {
 	s.api.HandleFunc("GET /v1/apps/{id}/logs", s.handleGetLogs)
 	s.registerGitAndReleaseRoutes()
 	s.registerActionRoutes()
+	s.registerGrantAndPlatformRoutes()
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {

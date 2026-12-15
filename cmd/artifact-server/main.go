@@ -14,26 +14,35 @@ import (
 	"time"
 
 	"github.com/buildsense-ai/catsco-artifacts/internal/auth"
+	"github.com/buildsense-ai/catsco-artifacts/internal/chathub"
 	"github.com/buildsense-ai/catsco-artifacts/internal/gitrepo"
+	"github.com/buildsense-ai/catsco-artifacts/internal/grants"
 	"github.com/buildsense-ai/catsco-artifacts/internal/release"
 	"github.com/buildsense-ai/catsco-artifacts/internal/runtime"
+	"github.com/buildsense-ai/catsco-artifacts/internal/scheduler"
 	"github.com/buildsense-ai/catsco-artifacts/internal/server"
 	"github.com/buildsense-ai/catsco-artifacts/internal/store"
 )
 
 func main() {
 	var (
-		addr           = flag.String("addr", envOrDefault("ARTIFACT_ADDR", ":8080"), "HTTP listen address")
-		domain         = flag.String("domain", envOrDefault("ARTIFACT_DOMAIN", "localhost"), "base domain for <slug>.artifact.<domain>")
-		scheme         = flag.String("scheme", envOrDefault("ARTIFACT_SCHEME", "http"), "public URL scheme (http or https)")
-		dataDir        = flag.String("data-dir", envOrDefault("ARTIFACT_DATA_DIR", "./data"), "data directory for SQLite DB and immutable Releases")
-		dbPath         = flag.String("db-path", envOrDefault("ARTIFACT_DB_PATH", ""), "SQLite database path (default: <data-dir>/catsco-artifacts.db)")
-		authMode       = flag.String("auth-mode", envOrDefault("ARTIFACT_AUTH_MODE", "dev"), "auth adapter mode: dev or http")
-		authURL        = flag.String("auth-url", envOrDefault("ARTIFACT_AUTH_URL", ""), "upstream auth verify URL when auth-mode=http")
-		publicBaseURL  = flag.String("public-base-url", envOrDefault("ARTIFACT_PUBLIC_BASE_URL", ""), "optional public base URL for control-plane and Git Smart HTTP URLs")
-		runtimeMode    = flag.String("runtime", envOrDefault("ARTIFACT_RUNTIME", "docker"), "dynamic Artifact runtime driver: docker or none")
-		idleTimeout    = flag.Duration("idle-timeout", 15*time.Minute, "idle auto-sleep window for dynamic Artifacts")
-		platformAPIURL = flag.String("platform-api-url", envOrDefault("ARTIFACT_PLATFORM_API_URL", ""), "host-reachable Platform API URL exposed to containers as PLATFORM_API_URL")
+		addr            = flag.String("addr", envOrDefault("ARTIFACT_ADDR", ":8080"), "HTTP listen address")
+		domain          = flag.String("domain", envOrDefault("ARTIFACT_DOMAIN", "localhost"), "base domain for <slug>.artifact.<domain>")
+		scheme          = flag.String("scheme", envOrDefault("ARTIFACT_SCHEME", "http"), "public URL scheme (http or https)")
+		dataDir         = flag.String("data-dir", envOrDefault("ARTIFACT_DATA_DIR", "./data"), "data directory for SQLite DB and immutable Releases")
+		dbPath          = flag.String("db-path", envOrDefault("ARTIFACT_DB_PATH", ""), "SQLite database path (default: <data-dir>/catsco-artifacts.db)")
+		authMode        = flag.String("auth-mode", envOrDefault("ARTIFACT_AUTH_MODE", "dev"), "auth adapter mode: dev or http")
+		authURL         = flag.String("auth-url", envOrDefault("ARTIFACT_AUTH_URL", ""), "upstream auth verify URL when auth-mode=http")
+		chathubMode     = flag.String("chathub-mode", envOrDefault("ARTIFACT_CHATHUB_MODE", "dev"), "ChatHub adapter mode: dev or http")
+		chathubURL      = flag.String("chathub-url", envOrDefault("ARTIFACT_CHATHUB_URL", ""), "upstream CatsCompany ChatHub base URL when chathub-mode=http")
+		grantURL        = flag.String("grant-url", envOrDefault("ARTIFACT_GRANT_URL", ""), "CatsCompany Session Grant authorization URL returned in grant_required responses")
+		grantKey        = flag.String("grant-key", envOrDefault("ARTIFACT_GRANT_KEY", ""), "AES-256-GCM encryption key material for Session Grants at rest")
+		platformSecret  = flag.String("platform-secret", envOrDefault("ARTIFACT_PLATFORM_SECRET", ""), "HMAC secret for per-Artifact PLATFORM_API_URL authentication")
+		publicBaseURL   = flag.String("public-base-url", envOrDefault("ARTIFACT_PUBLIC_BASE_URL", ""), "optional public base URL for control-plane and Git Smart HTTP URLs")
+		runtimeMode     = flag.String("runtime", envOrDefault("ARTIFACT_RUNTIME", "docker"), "dynamic Artifact runtime driver: docker or none")
+		idleTimeout     = flag.Duration("idle-timeout", 15*time.Minute, "idle auto-sleep window for dynamic Artifacts")
+		platformAPIURL  = flag.String("platform-api-url", envOrDefault("ARTIFACT_PLATFORM_API_URL", ""), "host-reachable Platform API URL exposed to containers as PLATFORM_API_URL")
+		enableScheduler = flag.Bool("enable-scheduler", envBoolOrDefault("ARTIFACT_ENABLE_SCHEDULER", true), "enable Cron scheduler for artifact.json schedules[]")
 	)
 	flag.Parse()
 
@@ -42,7 +51,9 @@ func main() {
 		resolvedDBPath = filepath.Join(*dataDir, "catsco-artifacts.db")
 	}
 
-	st, err := store.OpenSQLite(resolvedDBPath)
+	st, err := store.OpenSQLiteWithOptions(resolvedDBPath, store.Options{
+		EncryptionKey: strings.TrimSpace(*grantKey),
+	})
 	if err != nil {
 		log.Fatalf("open sqlite store: %v", err)
 	}
@@ -65,17 +76,46 @@ func main() {
 		log.Fatalf("unsupported --auth-mode %q (expected dev or http)", *authMode)
 	}
 
+	var (
+		hubClient chathub.Client
+		devInbox  *chathub.DevInboxClient
+	)
+	switch strings.ToLower(strings.TrimSpace(*chathubMode)) {
+	case "http":
+		if strings.TrimSpace(*chathubURL) == "" {
+			log.Fatal("ARTIFACT_CHATHUB_URL / --chathub-url is required when --chathub-mode=http")
+		}
+		hubClient = chathub.NewHTTPClient(*chathubURL, nil)
+	case "dev":
+		devInbox = chathub.NewDevInboxClient()
+		hubClient = devInbox
+	default:
+		log.Fatalf("unsupported --chathub-mode %q (expected dev or http)", *chathubMode)
+	}
+
+	resolvedPlatformSecret := strings.TrimSpace(*platformSecret)
+	if resolvedPlatformSecret == "" {
+		resolvedPlatformSecret = strings.TrimSpace(*grantKey)
+	}
+	grantSvc := grants.NewService(grants.Config{
+		Store:          st,
+		ChatHub:        hubClient,
+		GrantBaseURL:   strings.TrimSpace(*grantURL),
+		PlatformSecret: resolvedPlatformSecret,
+	})
+
+	resolvedPlatformAPI := strings.TrimSpace(*platformAPIURL)
+	if resolvedPlatformAPI == "" {
+		listenAddr := strings.TrimSpace(*addr)
+		if strings.HasPrefix(listenAddr, ":") {
+			listenAddr = "127.0.0.1" + listenAddr
+		}
+		resolvedPlatformAPI = "http://" + listenAddr
+	}
+
 	var driver runtime.Driver
 	switch strings.ToLower(strings.TrimSpace(*runtimeMode)) {
 	case "docker":
-		resolvedPlatformAPI := strings.TrimSpace(*platformAPIURL)
-		if resolvedPlatformAPI == "" {
-			listenAddr := strings.TrimSpace(*addr)
-			if strings.HasPrefix(listenAddr, ":") {
-				listenAddr = "127.0.0.1" + listenAddr
-			}
-			resolvedPlatformAPI = "http://" + listenAddr
-		}
 		dockerDriver := runtime.NewDockerDriver(
 			runtime.DockerConfig{PlatformAPIURL: resolvedPlatformAPI},
 			runtime.SupervisorConfig{IdleTimeout: *idleTimeout},
@@ -95,7 +135,10 @@ func main() {
 		DataDir:        *dataDir,
 		Driver:         driver,
 		Committer:      gitMgr,
-		PlatformAPIURL: *platformAPIURL,
+		PlatformAPIURL: resolvedPlatformAPI,
+		PlatformURLBuilder: func(artifactID string) (string, string) {
+			return grantSvc.PlatformURLForArtifact(resolvedPlatformAPI, artifactID), grantSvc.PlatformToken(artifactID)
+		},
 	})
 
 	handler := server.New(server.Config{
@@ -104,6 +147,8 @@ func main() {
 		Pipeline:      pipeline,
 		Driver:        driver,
 		Git:           gitMgr,
+		Grants:        grantSvc,
+		DevInbox:      devInbox,
 		Domain:        *domain,
 		Scheme:        *scheme,
 		PublicBaseURL: *publicBaseURL,
@@ -118,8 +163,17 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	if *enableScheduler && driver != nil {
+		sched := scheduler.New(scheduler.Config{
+			Store:  st,
+			Driver: driver,
+			Logger: log.Default(),
+		})
+		go sched.Run(ctx)
+	}
+
 	go func() {
-		log.Printf("artifact-server listening on %s (domain=*.artifact.%s, auth=%s)", *addr, *domain, *authMode)
+		log.Printf("artifact-server listening on %s (domain=*.artifact.%s, auth=%s, chathub=%s)", *addr, *domain, *authMode, *chathubMode)
 		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("http server failed: %v", err)
 		}
@@ -138,4 +192,16 @@ func envOrDefault(key, fallback string) string {
 		return v
 	}
 	return fallback
+}
+
+func envBoolOrDefault(key string, fallback bool) bool {
+	v := strings.ToLower(strings.TrimSpace(os.Getenv(key)))
+	switch v {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return fallback
+	}
 }

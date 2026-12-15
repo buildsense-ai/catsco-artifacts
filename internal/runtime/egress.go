@@ -225,9 +225,18 @@ func (p *EgressProxy) servePlatformBridge(w http.ResponseWriter, r *http.Request
 		http.Error(w, "platform API URL is not configured", http.StatusServiceUnavailable)
 		return
 	}
+	target := p.platformTarget
+	if prefix := strings.TrimRight(target.Path, "/"); prefix != "" {
+		if r.URL.Path == prefix || strings.HasPrefix(r.URL.Path, prefix+"/") {
+			cp := *target
+			cp.Path = ""
+			cp.RawPath = ""
+			target = &cp
+		}
+	}
 	rp := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
-			pr.SetURL(p.platformTarget)
+			pr.SetURL(target)
 			pr.SetXForwarded()
 		},
 	}
