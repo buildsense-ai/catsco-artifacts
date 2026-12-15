@@ -390,3 +390,126 @@ func TestSchedulerWakesSleepingDynamicArtifactOnSchedule(t *testing.T) {
 		t.Fatalf("expected only quarter-ping at 08:45, got %+v", res2)
 	}
 }
+
+func TestSchedulerPersistsRunStateAndDeduplicatesAcrossRestarts(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "sched-restart.db")
+	st1, err := store.OpenSQLite(dbPath)
+	if err != nil {
+		t.Fatalf("OpenSQLite #1: %v", err)
+	}
+	t.Cleanup(func() { _ = st1.Close() })
+
+	backend := newFakeCronBackend()
+	sup := runtime.NewSupervisor(backend, runtime.SupervisorConfig{
+		HealthcheckTimeout:  500 * time.Millisecond,
+		HealthcheckInterval: 15 * time.Millisecond,
+		MonitorInterval:     50 * time.Millisecond,
+		IdleTimeout:         10 * time.Second,
+	})
+	t.Cleanup(func() { _ = sup.Close() })
+
+	art, err := st1.CreateArtifact(ctx, contract.Artifact{
+		ID:         "art_sched_persist",
+		Slug:       "sched-persist",
+		Title:      "Persist Cron",
+		OwnerID:    "user-alice",
+		Visibility: contract.VisibilityPrivate,
+	})
+	if err != nil {
+		t.Fatalf("CreateArtifact: %v", err)
+	}
+	manifestJSON := `{
+		"title": "Persist Cron",
+		"start": "node app.js",
+		"healthcheck": "/health",
+		"schedules": [
+			{"name": "quarter-ping", "cron": "*/15 * * * *", "method": "POST", "path": "/cron/ping"}
+		]
+	}`
+	rel, err := st1.CreateRelease(ctx, contract.Release{
+		ID:           "rel_sched_persist_1",
+		ArtifactID:   art.ID,
+		Mode:         contract.HostingModeDynamic,
+		Status:       contract.ReleaseStatusBuilding,
+		ManifestJSON: manifestJSON,
+	})
+	if err != nil {
+		t.Fatalf("CreateRelease: %v", err)
+	}
+	manifest, _ := contract.ParseManifest([]byte(manifestJSON))
+	if _, err := sup.Start(ctx, runtime.StartSpec{
+		ArtifactID: art.ID,
+		Slug:       art.Slug,
+		ReleaseID:  rel.ID,
+		SourceDir:  t.TempDir(),
+		DataDir:    t.TempDir(),
+		Manifest:   manifest,
+	}); err != nil {
+		t.Fatalf("Supervisor.Start: %v", err)
+	}
+	if _, _, err := st1.PromoteRelease(ctx, art.ID, rel.ID, contract.HostingModeDynamic); err != nil {
+		t.Fatalf("PromoteRelease: %v", err)
+	}
+
+	// Scheduler #1 fires at 08:30:05 UTC.
+	sched1 := scheduler.New(scheduler.Config{
+		Store:  st1,
+		Driver: sup,
+		Now:    func() time.Time { return time.Date(2026, 6, 1, 8, 30, 5, 0, time.UTC) },
+	})
+	res1 := sched1.Tick(ctx)
+	if len(res1) != 1 || res1[0].Err != nil || res1[0].StatusCode != http.StatusOK {
+		t.Fatalf("expected 1 successful run on scheduler #1, got %+v", res1)
+	}
+
+	// Verify run state is persisted in SQLite.
+	persisted, err := st1.GetScheduleRun(ctx, art.ID, "quarter-ping")
+	if err != nil {
+		t.Fatalf("GetScheduleRun after scheduler #1: %v", err)
+	}
+	wantBucket := time.Date(2026, 6, 1, 8, 30, 0, 0, time.UTC)
+	if !persisted.LastRunAt.Equal(wantBucket) || persisted.LastStatus != http.StatusOK || persisted.LastError != "" {
+		t.Fatalf("unexpected persisted schedule run: %+v", persisted)
+	}
+	_ = st1.Close()
+
+	// Re-open the same SQLite DB with a fresh Scheduler #2 within the SAME minute (08:30:40 UTC).
+	st2, err := store.OpenSQLite(dbPath)
+	if err != nil {
+		t.Fatalf("OpenSQLite #2: %v", err)
+	}
+	t.Cleanup(func() { _ = st2.Close() })
+
+	sched2 := scheduler.New(scheduler.Config{
+		Store:  st2,
+		Driver: sup,
+		Now:    func() time.Time { return time.Date(2026, 6, 1, 8, 30, 40, 0, time.UTC) },
+	})
+	resDup := sched2.Tick(ctx)
+	if len(resDup) != 0 {
+		t.Fatalf("expected 0 duplicate runs after restart within same minute, got %+v", resDup)
+	}
+	if got := len(backend.getHits()); got != 1 {
+		t.Fatalf("expected exactly 1 total HTTP hit across restart in same minute, got %d", got)
+	}
+
+	// Next matching minute (08:45:00 UTC) fires normally on Scheduler #2 and updates SQLite.
+	sched3 := scheduler.New(scheduler.Config{
+		Store:  st2,
+		Driver: sup,
+		Now:    func() time.Time { return time.Date(2026, 6, 1, 8, 45, 0, 0, time.UTC) },
+	})
+	resNext := sched3.Tick(ctx)
+	if len(resNext) != 1 || resNext[0].Err != nil {
+		t.Fatalf("expected 1 run at next matching minute 08:45, got %+v", resNext)
+	}
+	updated, err := st2.GetScheduleRun(ctx, art.ID, "quarter-ping")
+	if err != nil {
+		t.Fatalf("GetScheduleRun after 08:45: %v", err)
+	}
+	wantNext := time.Date(2026, 6, 1, 8, 45, 0, 0, time.UTC)
+	if !updated.LastRunAt.Equal(wantNext) || updated.LastStatus != http.StatusOK {
+		t.Fatalf("expected updated persisted LastRunAt=%v, got %+v", wantNext, updated)
+	}
+}

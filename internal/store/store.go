@@ -51,6 +51,15 @@ type GrantInjection struct {
 	CreatedAt      time.Time
 }
 
+// ScheduleRun persists the last execution state of an Artifact's declared cron schedule.
+type ScheduleRun struct {
+	ArtifactID   string
+	ScheduleName string
+	LastRunAt    time.Time
+	LastStatus   int
+	LastError    string
+}
+
 // Store is the control-plane persistence seam for Artifacts, Releases, and Session Grants.
 type Store interface {
 	CreateArtifact(ctx context.Context, art contract.Artifact) (contract.Artifact, error)
@@ -76,6 +85,9 @@ type Store interface {
 	GetGrantInjectionByIdempotencyKey(ctx context.Context, grantID, operation, idempotencyKey string) (GrantInjection, error)
 	RecordGrantInjection(ctx context.Context, inj GrantInjection) error
 	CountGrantInjectionsSince(ctx context.Context, grantID string, since time.Time) (count int, oldest time.Time, err error)
+
+	RecordScheduleRun(ctx context.Context, run ScheduleRun) error
+	GetScheduleRun(ctx context.Context, artifactID, scheduleName string) (ScheduleRun, error)
 
 	Close() error
 }

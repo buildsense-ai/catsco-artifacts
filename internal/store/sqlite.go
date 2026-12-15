@@ -85,6 +85,16 @@ CREATE TABLE IF NOT EXISTS grant_injections (
 
 CREATE INDEX IF NOT EXISTS idx_grant_injections_grant_time ON grant_injections(grant_id, created_at DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_grant_injections_idem ON grant_injections(grant_id, operation, idempotency_key) WHERE idempotency_key != '';
+
+CREATE TABLE IF NOT EXISTS schedule_runs (
+	artifact_id TEXT NOT NULL,
+	schedule_name TEXT NOT NULL,
+	last_run_at TEXT NOT NULL,
+	last_status INTEGER NOT NULL DEFAULT 0,
+	last_error TEXT NOT NULL DEFAULT '',
+	PRIMARY KEY (artifact_id, schedule_name),
+	FOREIGN KEY(artifact_id) REFERENCES artifacts(id) ON DELETE CASCADE
+);
 `
 
 // SQLiteStore implements Store using pure-Go SQLite in WAL mode.
@@ -742,6 +752,51 @@ func (s *SQLiteStore) CountGrantInjectionsSince(ctx context.Context, grantID str
 		oldest, _ = time.Parse(time.RFC3339Nano, oldestRaw.String)
 	}
 	return count, oldest, nil
+}
+
+func (s *SQLiteStore) RecordScheduleRun(ctx context.Context, run ScheduleRun) error {
+	if run.LastRunAt.IsZero() {
+		run.LastRunAt = time.Now().UTC()
+	}
+	_, err := s.db.ExecContext(ctx, `
+		INSERT INTO schedule_runs (artifact_id, schedule_name, last_run_at, last_status, last_error)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(artifact_id, schedule_name) DO UPDATE SET
+			last_run_at = excluded.last_run_at,
+			last_status = excluded.last_status,
+			last_error = excluded.last_error`,
+		run.ArtifactID,
+		run.ScheduleName,
+		run.LastRunAt.UTC().Format(fixedRFC3339NanoUTC),
+		run.LastStatus,
+		run.LastError,
+	)
+	if err != nil {
+		return fmt.Errorf("record schedule run: %w", err)
+	}
+	return nil
+}
+
+func (s *SQLiteStore) GetScheduleRun(ctx context.Context, artifactID, scheduleName string) (ScheduleRun, error) {
+	var (
+		run       ScheduleRun
+		lastRunAt string
+	)
+	err := s.db.QueryRowContext(ctx, `
+		SELECT artifact_id, schedule_name, last_run_at, last_status, last_error
+		FROM schedule_runs
+		WHERE artifact_id = ? AND schedule_name = ?`,
+		artifactID,
+		scheduleName,
+	).Scan(&run.ArtifactID, &run.ScheduleName, &lastRunAt, &run.LastStatus, &run.LastError)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ScheduleRun{}, ErrNotFound
+		}
+		return ScheduleRun{}, fmt.Errorf("get schedule run: %w", err)
+	}
+	run.LastRunAt, _ = time.Parse(time.RFC3339Nano, lastRunAt)
+	return run, nil
 }
 
 func (s *SQLiteStore) scanSessionGrant(row rowScanner) (SessionGrantRecord, error) {
