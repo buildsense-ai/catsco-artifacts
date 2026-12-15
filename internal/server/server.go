@@ -68,6 +68,7 @@ func (s *Server) registerRoutes() {
 	s.api.HandleFunc("GET /v1/apps/{id}/access", s.handleAccessCheck)
 	s.api.HandleFunc("POST /v1/apps/{id}/deploy", s.handleDeployArtifact)
 	s.api.HandleFunc("GET /v1/apps/{id}/releases", s.handleListReleases)
+	s.api.HandleFunc("GET /v1/apps/{id}/logs", s.handleGetLogs)
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -299,6 +300,11 @@ func (s *Server) handleUpdateArtifact(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "store_error", "failed to update artifact")
 		return
 	}
+	if req.AlwaysOn != nil {
+		if lc, ok := s.cfg.Driver.(runtime.LifecycleController); ok {
+			lc.SetAlwaysOn(updated.ID, updated.AlwaysOn)
+		}
+	}
 	writeJSON(w, http.StatusOK, s.decorateArtifact(updated))
 }
 
@@ -330,6 +336,9 @@ func (s *Server) handleDeleteArtifact(w http.ResponseWriter, r *http.Request) {
 	if err := s.cfg.Store.DeleteArtifact(r.Context(), art.ID); err != nil {
 		writeError(w, http.StatusInternalServerError, "store_error", "failed to delete artifact")
 		return
+	}
+	if s.cfg.Driver != nil {
+		_ = s.cfg.Driver.Stop(r.Context(), art.ID, "")
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -477,6 +486,86 @@ func (s *Server) handleListReleases(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, contract.ListReleasesResponse{Releases: rels})
 }
 
+func (s *Server) handleGetLogs(w http.ResponseWriter, r *http.Request) {
+	ident, err := s.cfg.Auth.Verify(r.Context(), auth.ExtractVerifyRequest(r, ""))
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "auth_error", "failed to verify identity")
+		return
+	}
+	if !ident.Authenticated || ident.UserID == "" {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+
+	art, err := s.cfg.Store.GetArtifactByID(r.Context(), r.PathValue("id"))
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "artifact not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "store_error", "failed to load artifact")
+		return
+	}
+	if art.OwnerID != ident.UserID {
+		writeError(w, http.StatusForbidden, "forbidden", "only the artifact owner can inspect logs")
+		return
+	}
+
+	releaseID := strings.TrimSpace(r.URL.Query().Get("release_id"))
+	var (
+		rel     contract.Release
+		haveRel bool
+	)
+	if releaseID != "" {
+		loaded, err := s.cfg.Store.GetRelease(r.Context(), art.ID, releaseID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "release_not_found", "release not found")
+				return
+			}
+			writeError(w, http.StatusInternalServerError, "store_error", "failed to load release")
+			return
+		}
+		rel = loaded
+		haveRel = true
+	} else if art.LiveReleaseID != "" {
+		if loaded, err := s.cfg.Store.GetRelease(r.Context(), art.ID, art.LiveReleaseID); err == nil {
+			rel = loaded
+			haveRel = true
+		}
+	} else {
+		if rels, err := s.cfg.Store.ListReleases(r.Context(), art.ID); err == nil && len(rels) > 0 {
+			rel = rels[0]
+			haveRel = true
+		}
+	}
+
+	resp := contract.LogsResponse{
+		ArtifactID: art.ID,
+	}
+	if haveRel {
+		resp.ReleaseID = rel.ID
+		resp.ReleaseStatus = rel.Status
+		resp.BuildLog = rel.BuildLog
+		resp.ErrorMessage = rel.ErrorMessage
+
+		if lr, ok := s.cfg.Driver.(runtime.LogReader); ok {
+			if rtLogs, err := lr.Logs(r.Context(), art.ID, rel.ID); err == nil {
+				resp.RuntimeLog = rtLogs
+			}
+		}
+		if lc, ok := s.cfg.Driver.(runtime.LifecycleController); ok {
+			if st, found := lc.Status(art.ID, rel.ID); found {
+				resp.RuntimeStatus = string(st.State)
+				if resp.ErrorMessage == "" && st.LastError != "" {
+					resp.ErrorMessage = st.LastError
+				}
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
 func openDeployArchive(r *http.Request) (io.Reader, func(), error) {
 	ct := r.Header.Get("Content-Type")
 	mediaType, _, _ := mime.ParseMediaType(ct)
@@ -576,6 +665,9 @@ func (s *Server) proxyDynamicRelease(w http.ResponseWriter, r *http.Request, art
 			pr.SetXForwarded()
 			stripCatscoHeaders(pr.Out.Header)
 			stampCatscoHeaders(pr.Out.Header, art, ident)
+		},
+		ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, _ error) {
+			writeError(rw, http.StatusBadGateway, "runtime_proxy_error", "failed to reach artifact runtime")
 		},
 	}
 	proxy.ServeHTTP(w, r)

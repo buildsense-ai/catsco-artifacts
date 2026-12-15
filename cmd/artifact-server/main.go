@@ -15,19 +15,23 @@ import (
 
 	"github.com/buildsense-ai/catsco-artifacts/internal/auth"
 	"github.com/buildsense-ai/catsco-artifacts/internal/release"
+	"github.com/buildsense-ai/catsco-artifacts/internal/runtime"
 	"github.com/buildsense-ai/catsco-artifacts/internal/server"
 	"github.com/buildsense-ai/catsco-artifacts/internal/store"
 )
 
 func main() {
 	var (
-		addr     = flag.String("addr", envOrDefault("ARTIFACT_ADDR", ":8080"), "HTTP listen address")
-		domain   = flag.String("domain", envOrDefault("ARTIFACT_DOMAIN", "localhost"), "base domain for <slug>.artifact.<domain>")
-		scheme   = flag.String("scheme", envOrDefault("ARTIFACT_SCHEME", "http"), "public URL scheme (http or https)")
-		dataDir  = flag.String("data-dir", envOrDefault("ARTIFACT_DATA_DIR", "./data"), "data directory for SQLite DB and immutable Releases")
-		dbPath   = flag.String("db-path", envOrDefault("ARTIFACT_DB_PATH", ""), "SQLite database path (default: <data-dir>/catsco-artifacts.db)")
-		authMode = flag.String("auth-mode", envOrDefault("ARTIFACT_AUTH_MODE", "dev"), "auth adapter mode: dev or http")
-		authURL  = flag.String("auth-url", envOrDefault("ARTIFACT_AUTH_URL", ""), "upstream auth verify URL when auth-mode=http")
+		addr           = flag.String("addr", envOrDefault("ARTIFACT_ADDR", ":8080"), "HTTP listen address")
+		domain         = flag.String("domain", envOrDefault("ARTIFACT_DOMAIN", "localhost"), "base domain for <slug>.artifact.<domain>")
+		scheme         = flag.String("scheme", envOrDefault("ARTIFACT_SCHEME", "http"), "public URL scheme (http or https)")
+		dataDir        = flag.String("data-dir", envOrDefault("ARTIFACT_DATA_DIR", "./data"), "data directory for SQLite DB and immutable Releases")
+		dbPath         = flag.String("db-path", envOrDefault("ARTIFACT_DB_PATH", ""), "SQLite database path (default: <data-dir>/catsco-artifacts.db)")
+		authMode       = flag.String("auth-mode", envOrDefault("ARTIFACT_AUTH_MODE", "dev"), "auth adapter mode: dev or http")
+		authURL        = flag.String("auth-url", envOrDefault("ARTIFACT_AUTH_URL", ""), "upstream auth verify URL when auth-mode=http")
+		runtimeMode    = flag.String("runtime", envOrDefault("ARTIFACT_RUNTIME", "docker"), "dynamic Artifact runtime driver: docker or none")
+		idleTimeout    = flag.Duration("idle-timeout", 15*time.Minute, "idle auto-sleep window for dynamic Artifacts")
+		platformAPIURL = flag.String("platform-api-url", envOrDefault("ARTIFACT_PLATFORM_API_URL", ""), "host-reachable Platform API URL exposed to containers as PLATFORM_API_URL")
 	)
 	flag.Parse()
 
@@ -59,15 +63,41 @@ func main() {
 		log.Fatalf("unsupported --auth-mode %q (expected dev or http)", *authMode)
 	}
 
+	var driver runtime.Driver
+	switch strings.ToLower(strings.TrimSpace(*runtimeMode)) {
+	case "docker":
+		resolvedPlatformAPI := strings.TrimSpace(*platformAPIURL)
+		if resolvedPlatformAPI == "" {
+			listenAddr := strings.TrimSpace(*addr)
+			if strings.HasPrefix(listenAddr, ":") {
+				listenAddr = "127.0.0.1" + listenAddr
+			}
+			resolvedPlatformAPI = "http://" + listenAddr
+		}
+		dockerDriver := runtime.NewDockerDriver(
+			runtime.DockerConfig{PlatformAPIURL: resolvedPlatformAPI},
+			runtime.SupervisorConfig{IdleTimeout: *idleTimeout},
+		)
+		defer func() { _ = dockerDriver.Close() }()
+		driver = dockerDriver
+	case "none", "":
+		driver = nil
+	default:
+		log.Fatalf("unsupported --runtime %q (expected docker or none)", *runtimeMode)
+	}
+
 	pipeline := release.NewPipeline(release.Config{
-		Store:   st,
-		DataDir: *dataDir,
+		Store:          st,
+		DataDir:        *dataDir,
+		Driver:         driver,
+		PlatformAPIURL: *platformAPIURL,
 	})
 
 	handler := server.New(server.Config{
 		Store:    st,
 		Auth:     verifier,
 		Pipeline: pipeline,
+		Driver:   driver,
 		Domain:   *domain,
 		Scheme:   *scheme,
 	})
