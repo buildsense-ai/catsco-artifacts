@@ -565,15 +565,17 @@ func (s *Server) handleGetLogs(w http.ResponseWriter, r *http.Request) {
 		}
 		rel = loaded
 		haveRel = true
-	} else if art.LiveReleaseID != "" {
-		if loaded, err := s.cfg.Store.GetRelease(r.Context(), art.ID, art.LiveReleaseID); err == nil {
-			rel = loaded
-			haveRel = true
-		}
 	} else {
+		// Always prefer the most recent Release so failed build/startup logs
+		// are immediately visible even while an older Release remains live.
 		if rels, err := s.cfg.Store.ListReleases(r.Context(), art.ID); err == nil && len(rels) > 0 {
 			rel = rels[0]
 			haveRel = true
+		} else if art.LiveReleaseID != "" {
+			if loaded, err := s.cfg.Store.GetRelease(r.Context(), art.ID, art.LiveReleaseID); err == nil {
+				rel = loaded
+				haveRel = true
+			}
 		}
 	}
 
@@ -582,17 +584,29 @@ func (s *Server) handleGetLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	if haveRel {
 		resp.ReleaseID = rel.ID
+		resp.Version = rel.Version
+		resp.CommitSHA = rel.CommitSHA
+		resp.Mode = rel.Mode
+		resp.Status = rel.Status
 		resp.ReleaseStatus = rel.Status
 		resp.BuildLog = rel.BuildLog
 		resp.ErrorMessage = rel.ErrorMessage
 
+		// When inspecting latest logs and the latest Release failed while an
+		// earlier Release is still live, also surface the live container's
+		// runtime logs and status alongside the failed Release's build logs.
+		runtimeRelID := rel.ID
+		if releaseID == "" && rel.Status != contract.ReleaseStatusLive && art.LiveReleaseID != "" {
+			runtimeRelID = art.LiveReleaseID
+		}
+
 		if lr, ok := s.cfg.Driver.(runtime.LogReader); ok {
-			if rtLogs, err := lr.Logs(r.Context(), art.ID, rel.ID); err == nil {
+			if rtLogs, err := lr.Logs(r.Context(), art.ID, runtimeRelID); err == nil {
 				resp.RuntimeLog = rtLogs
 			}
 		}
 		if lc, ok := s.cfg.Driver.(runtime.LifecycleController); ok {
-			if st, found := lc.Status(art.ID, rel.ID); found {
+			if st, found := lc.Status(art.ID, runtimeRelID); found {
 				resp.RuntimeStatus = string(st.State)
 				if resp.ErrorMessage == "" && st.LastError != "" {
 					resp.ErrorMessage = st.LastError

@@ -228,7 +228,7 @@ Global flags:
 Dev/Ops commands:
   create    Create a new Artifact
   deploy    Package and deploy a local directory or archive as a new Release
-  logs      Fetch latest deployment or specific Release build/startup logs
+  logs      Fetch latest Release build/startup logs and live runtime logs
   rollback  Roll back an Artifact to a previous healthy Release
   fork      Fork a public Artifact into your own Artifact
 

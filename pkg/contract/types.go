@@ -242,6 +242,10 @@ type ListReleasesResponse struct {
 type LogsResponse struct {
 	ArtifactID    string        `json:"artifact_id"`
 	ReleaseID     string        `json:"release_id,omitempty"`
+	Version       int           `json:"version,omitempty"`
+	CommitSHA     string        `json:"commit_sha,omitempty"`
+	Mode          HostingMode   `json:"mode,omitempty"`
+	Status        ReleaseStatus `json:"status,omitempty"`
 	ReleaseStatus ReleaseStatus `json:"release_status,omitempty"`
 	RuntimeStatus string        `json:"runtime_status,omitempty"`
 	BuildLog      string        `json:"build_log,omitempty"`
