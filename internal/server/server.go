@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"os"
 	"strings"
 
 	"github.com/buildsense-ai/catsco-artifacts/internal/auth"
@@ -20,6 +22,7 @@ import (
 	"github.com/buildsense-ai/catsco-artifacts/internal/runtime"
 	"github.com/buildsense-ai/catsco-artifacts/internal/store"
 	"github.com/buildsense-ai/catsco-artifacts/pkg/contract"
+	"github.com/buildsense-ai/catsco-artifacts/templates"
 	"github.com/google/uuid"
 )
 
@@ -72,6 +75,9 @@ func New(cfg Config) *Server {
 		grants:          grantSvc,
 		subdomainSuffix: ".artifact." + cfg.Domain,
 		api:             http.NewServeMux(),
+	}
+	if cfg.Pipeline != nil && cfg.Driver != nil {
+		_ = cfg.Pipeline.RehydrateDynamicReleases(context.Background())
 	}
 	s.registerRoutes()
 	return s
@@ -168,6 +174,12 @@ func (s *Server) handleCreateArtifact(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	tpl := templates.Normalize(req.Template)
+	if tpl != "" && !templates.IsValid(tpl) {
+		writeError(w, http.StatusBadRequest, "invalid_template", fmt.Sprintf("invalid template %q: must be one of %s", req.Template, strings.Join(templates.Names(), ", ")))
+		return
+	}
+
 	art, err := s.cfg.Store.CreateArtifact(r.Context(), contract.Artifact{
 		ID:          "art_" + uuid.NewString(),
 		Slug:        req.Slug,
@@ -193,7 +205,53 @@ func (s *Server) handleCreateArtifact(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if tpl != "" {
+		art, err = s.scaffoldInitialTemplate(r.Context(), art, tpl)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "template_scaffold_failed", err.Error())
+			return
+		}
+	}
+
 	writeJSON(w, http.StatusCreated, s.decorateArtifact(r, art))
+}
+
+func (s *Server) scaffoldInitialTemplate(ctx context.Context, art contract.Artifact, tpl string) (contract.Artifact, error) {
+	if s.cfg.Pipeline != nil && (!templates.IsDynamic(tpl) || s.cfg.Driver != nil) {
+		deployedArt, _, err := s.cfg.Pipeline.DeploySource(ctx, art.ID, func(destDir string) error {
+			return templates.Materialize(tpl, destDir)
+		})
+		if err == nil {
+			return deployedArt, nil
+		}
+		// If a dynamic template fails runtime boot, still leave the scaffolded
+		// source committed in bare Git when possible so the owner can inspect
+		// logs and iterate immediately.
+		if s.cfg.Git != nil {
+			_ = s.commitTemplateToGit(ctx, art.ID, tpl)
+		}
+		return art, err
+	}
+
+	if s.cfg.Git != nil {
+		if err := s.commitTemplateToGit(ctx, art.ID, tpl); err != nil {
+			return art, err
+		}
+	}
+	return art, nil
+}
+
+func (s *Server) commitTemplateToGit(ctx context.Context, artifactID, tpl string) error {
+	tmpDir, err := os.MkdirTemp("", "catsco-tpl-*")
+	if err != nil {
+		return fmt.Errorf("create temp template dir: %w", err)
+	}
+	defer os.RemoveAll(tmpDir)
+	if err := templates.Materialize(tpl, tmpDir); err != nil {
+		return err
+	}
+	_, err = s.cfg.Git.CommitReleaseDir(ctx, artifactID, tmpDir, fmt.Sprintf("scaffold %s template", tpl))
+	return err
 }
 
 func (s *Server) handleListArtifacts(w http.ResponseWriter, r *http.Request) {
@@ -278,27 +336,8 @@ func (s *Server) handleGetArtifact(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleUpdateArtifact(w http.ResponseWriter, r *http.Request) {
-	ident, err := s.cfg.Auth.Verify(r.Context(), auth.ExtractVerifyRequest(r, ""))
-	if err != nil {
-		writeError(w, http.StatusBadGateway, "auth_error", "failed to verify identity")
-		return
-	}
-	if !ident.Authenticated || ident.UserID == "" {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
-		return
-	}
-
-	art, err := s.cfg.Store.GetArtifactByID(r.Context(), r.PathValue("id"))
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "not_found", "artifact not found")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "store_error", "failed to load artifact")
-		return
-	}
-	if art.OwnerID != ident.UserID {
-		writeError(w, http.StatusForbidden, "forbidden", "only the artifact owner can modify settings")
+	art, _, ok := s.requireOwnerArtifact(w, r, "only the artifact owner can modify settings")
+	if !ok {
 		return
 	}
 
@@ -343,27 +382,8 @@ func (s *Server) handleUpdateArtifact(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteArtifact(w http.ResponseWriter, r *http.Request) {
-	ident, err := s.cfg.Auth.Verify(r.Context(), auth.ExtractVerifyRequest(r, ""))
-	if err != nil {
-		writeError(w, http.StatusBadGateway, "auth_error", "failed to verify identity")
-		return
-	}
-	if !ident.Authenticated || ident.UserID == "" {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
-		return
-	}
-
-	art, err := s.cfg.Store.GetArtifactByID(r.Context(), r.PathValue("id"))
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "not_found", "artifact not found")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "store_error", "failed to load artifact")
-		return
-	}
-	if art.OwnerID != ident.UserID {
-		writeError(w, http.StatusForbidden, "forbidden", "only the artifact owner can delete this artifact")
+	art, _, ok := s.requireOwnerArtifact(w, r, "only the artifact owner can delete this artifact")
+	if !ok {
 		return
 	}
 
@@ -423,28 +443,8 @@ func (s *Server) handleAccessCheck(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeployArtifact(w http.ResponseWriter, r *http.Request) {
-	ident, err := s.cfg.Auth.Verify(r.Context(), auth.ExtractVerifyRequest(r, ""))
-	if err != nil {
-		writeError(w, http.StatusBadGateway, "auth_error", "failed to verify identity")
-		return
-	}
-	if !ident.Authenticated || ident.UserID == "" {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
-		return
-	}
-
-	artifactID := r.PathValue("id")
-	art, err := s.cfg.Store.GetArtifactByID(r.Context(), artifactID)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "not_found", "artifact not found")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "store_error", "failed to load artifact")
-		return
-	}
-	if art.OwnerID != ident.UserID {
-		writeError(w, http.StatusForbidden, "forbidden", "only the artifact owner can deploy new releases")
+	art, _, ok := s.requireOwnerArtifact(w, r, "only the artifact owner can deploy new releases")
+	if !ok {
 		return
 	}
 
@@ -488,27 +488,8 @@ func (s *Server) handleDeployArtifact(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListReleases(w http.ResponseWriter, r *http.Request) {
-	ident, err := s.cfg.Auth.Verify(r.Context(), auth.ExtractVerifyRequest(r, ""))
-	if err != nil {
-		writeError(w, http.StatusBadGateway, "auth_error", "failed to verify identity")
-		return
-	}
-	if !ident.Authenticated || ident.UserID == "" {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
-		return
-	}
-
-	art, err := s.cfg.Store.GetArtifactByID(r.Context(), r.PathValue("id"))
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "not_found", "artifact not found")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "store_error", "failed to load artifact")
-		return
-	}
-	if art.OwnerID != ident.UserID {
-		writeError(w, http.StatusForbidden, "forbidden", "only the artifact owner can inspect releases")
+	art, _, ok := s.requireOwnerArtifact(w, r, "only the artifact owner can inspect releases")
+	if !ok {
 		return
 	}
 
@@ -524,27 +505,8 @@ func (s *Server) handleListReleases(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetLogs(w http.ResponseWriter, r *http.Request) {
-	ident, err := s.cfg.Auth.Verify(r.Context(), auth.ExtractVerifyRequest(r, ""))
-	if err != nil {
-		writeError(w, http.StatusBadGateway, "auth_error", "failed to verify identity")
-		return
-	}
-	if !ident.Authenticated || ident.UserID == "" {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
-		return
-	}
-
-	art, err := s.cfg.Store.GetArtifactByID(r.Context(), r.PathValue("id"))
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "not_found", "artifact not found")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "store_error", "failed to load artifact")
-		return
-	}
-	if art.OwnerID != ident.UserID {
-		writeError(w, http.StatusForbidden, "forbidden", "only the artifact owner can inspect logs")
+	art, _, ok := s.requireOwnerArtifact(w, r, "only the artifact owner can inspect logs")
+	if !ok {
 		return
 	}
 
@@ -565,15 +527,17 @@ func (s *Server) handleGetLogs(w http.ResponseWriter, r *http.Request) {
 		}
 		rel = loaded
 		haveRel = true
-	} else if art.LiveReleaseID != "" {
-		if loaded, err := s.cfg.Store.GetRelease(r.Context(), art.ID, art.LiveReleaseID); err == nil {
-			rel = loaded
-			haveRel = true
-		}
 	} else {
+		// Always prefer the most recent Release so failed build/startup logs
+		// are immediately visible even while an older Release remains live.
 		if rels, err := s.cfg.Store.ListReleases(r.Context(), art.ID); err == nil && len(rels) > 0 {
 			rel = rels[0]
 			haveRel = true
+		} else if art.LiveReleaseID != "" {
+			if loaded, err := s.cfg.Store.GetRelease(r.Context(), art.ID, art.LiveReleaseID); err == nil {
+				rel = loaded
+				haveRel = true
+			}
 		}
 	}
 
@@ -582,17 +546,29 @@ func (s *Server) handleGetLogs(w http.ResponseWriter, r *http.Request) {
 	}
 	if haveRel {
 		resp.ReleaseID = rel.ID
+		resp.Version = rel.Version
+		resp.CommitSHA = rel.CommitSHA
+		resp.Mode = rel.Mode
+		resp.Status = rel.Status
 		resp.ReleaseStatus = rel.Status
 		resp.BuildLog = rel.BuildLog
 		resp.ErrorMessage = rel.ErrorMessage
 
+		// When inspecting latest logs and the latest Release failed while an
+		// earlier Release is still live, also surface the live container's
+		// runtime logs and status alongside the failed Release's build logs.
+		runtimeRelID := rel.ID
+		if releaseID == "" && rel.Status != contract.ReleaseStatusLive && art.LiveReleaseID != "" {
+			runtimeRelID = art.LiveReleaseID
+		}
+
 		if lr, ok := s.cfg.Driver.(runtime.LogReader); ok {
-			if rtLogs, err := lr.Logs(r.Context(), art.ID, rel.ID); err == nil {
+			if rtLogs, err := lr.Logs(r.Context(), art.ID, runtimeRelID); err == nil {
 				resp.RuntimeLog = rtLogs
 			}
 		}
 		if lc, ok := s.cfg.Driver.(runtime.LifecycleController); ok {
-			if st, found := lc.Status(art.ID, rel.ID); found {
+			if st, found := lc.Status(art.ID, runtimeRelID); found {
 				resp.RuntimeStatus = string(st.State)
 				if resp.ErrorMessage == "" && st.LastError != "" {
 					resp.ErrorMessage = st.LastError
@@ -680,12 +656,25 @@ func (s *Server) serveArtifactSubdomain(w http.ResponseWriter, r *http.Request, 
 	}
 }
 
+func (s *Server) resolveDynamicEndpoint(ctx context.Context, art contract.Artifact, rel contract.Release) (string, error) {
+	if s.cfg.Driver == nil {
+		return "", errors.New("dynamic runtime driver is not configured")
+	}
+	endpoint, err := s.cfg.Driver.ResolveEndpoint(ctx, art.ID, rel.ID)
+	if err != nil && errors.Is(err, runtime.ErrNotFound) && s.cfg.Pipeline != nil {
+		if rehydrateErr := s.cfg.Pipeline.RehydrateRelease(art, rel); rehydrateErr == nil {
+			endpoint, err = s.cfg.Driver.ResolveEndpoint(ctx, art.ID, rel.ID)
+		}
+	}
+	return endpoint, err
+}
+
 func (s *Server) proxyDynamicRelease(w http.ResponseWriter, r *http.Request, art contract.Artifact, rel contract.Release, ident auth.Identity) {
 	if s.cfg.Driver == nil {
 		writeError(w, http.StatusBadGateway, "runtime_unavailable", "dynamic runtime driver is not configured")
 		return
 	}
-	endpoint, err := s.cfg.Driver.ResolveEndpoint(r.Context(), art.ID, rel.ID)
+	endpoint, err := s.resolveDynamicEndpoint(r.Context(), art, rel)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "runtime_unavailable", "artifact runtime is unavailable")
 		return
@@ -701,6 +690,9 @@ func (s *Server) proxyDynamicRelease(w http.ResponseWriter, r *http.Request, art
 			pr.SetURL(target)
 			pr.SetXForwarded()
 			stripCatscoHeaders(pr.Out.Header)
+			// Never forward raw Visitor credentials to untrusted Artifact containers.
+			pr.Out.Header.Del("Authorization")
+			pr.Out.Header.Del("Cookie")
 			stampCatscoHeaders(pr.Out.Header, art, ident)
 		},
 		ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, _ error) {

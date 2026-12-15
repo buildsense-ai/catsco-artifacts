@@ -81,6 +81,14 @@ type LifecycleController interface {
 	Close() error
 }
 
+// SleepingRegistrar is an optional capability interface satisfied by
+// RuntimeDrivers that can register an already-promoted dynamic Release in a
+// sleeping state (such as after a server restart) so the next request or
+// schedule triggers transparent cold-wake.
+type SleepingRegistrar interface {
+	RegisterSleeping(spec StartSpec)
+}
+
 // BuildResult is produced by a Backend when building a Release image.
 type BuildResult struct {
 	ImageID  string

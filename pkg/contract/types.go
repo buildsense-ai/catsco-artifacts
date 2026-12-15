@@ -86,8 +86,8 @@ type ActionSpec struct {
 	Description  string          `json:"description,omitempty"`
 	Method       string          `json:"method,omitempty"`
 	Path         string          `json:"path"`
-	Auth         string          `json:"auth,omitempty"`
-	Access       string          `json:"access,omitempty"`
+	Auth         ActionAuth      `json:"auth,omitempty"`
+	Access       ActionAccess    `json:"access,omitempty"`
 	ReadOnly     *bool           `json:"read_only,omitempty"`
 	InputSchema  json.RawMessage `json:"input_schema,omitempty"`
 	OutputSchema json.RawMessage `json:"output_schema,omitempty"`
@@ -176,6 +176,7 @@ type CreateArtifactRequest struct {
 	Title       string     `json:"title"`
 	Description string     `json:"description,omitempty"`
 	Visibility  Visibility `json:"visibility,omitempty"`
+	Template    string     `json:"template,omitempty"`
 }
 
 // UpdateArtifactRequest is the payload for PATCH /v1/apps/{id}.
@@ -242,6 +243,10 @@ type ListReleasesResponse struct {
 type LogsResponse struct {
 	ArtifactID    string        `json:"artifact_id"`
 	ReleaseID     string        `json:"release_id,omitempty"`
+	Version       int           `json:"version,omitempty"`
+	CommitSHA     string        `json:"commit_sha,omitempty"`
+	Mode          HostingMode   `json:"mode,omitempty"`
+	Status        ReleaseStatus `json:"status,omitempty"`
 	ReleaseStatus ReleaseStatus `json:"release_status,omitempty"`
 	RuntimeStatus string        `json:"runtime_status,omitempty"`
 	BuildLog      string        `json:"build_log,omitempty"`

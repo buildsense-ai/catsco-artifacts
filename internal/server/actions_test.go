@@ -433,7 +433,7 @@ func TestActionProxyForwardingAndTrustedHeaders(t *testing.T) {
 			t.Fatalf("expected 201 from upstream, got %d: %s", resp.StatusCode, readBody(t, resp))
 		}
 		out := decodeJSON[map[string]any](t, resp)
-		if out["ok"] != true || out["actor"] != contract.ActorTypeAgent || out["user"] != "user-alice" {
+		if out["ok"] != true || out["actor"] != string(contract.ActorTypeAgent) || out["user"] != "user-alice" {
 			t.Fatalf("unexpected action response: %v", out)
 		}
 
@@ -450,7 +450,7 @@ func TestActionProxyForwardingAndTrustedHeaders(t *testing.T) {
 		if !strings.Contains(last.Body, `"Finish Ticket #5"`) {
 			t.Fatalf("expected forwarded JSON payload, got %q", last.Body)
 		}
-		if got := last.Headers.Get(contract.HeaderActorType); got != contract.ActorTypeAgent {
+		if got := last.Headers.Get(contract.HeaderActorType); got != string(contract.ActorTypeAgent) {
 			t.Fatalf("expected %s=%q, got %q", contract.HeaderActorType, contract.ActorTypeAgent, got)
 		}
 		if got := last.Headers.Get(contract.HeaderUserID); got != "user-alice" {
@@ -738,7 +738,7 @@ func TestActionAuthorizationAndReadWriteSemantics(t *testing.T) {
 			mu.Lock()
 			seen := lastReq.Headers
 			mu.Unlock()
-			if seen.Get(contract.HeaderActorType) != contract.ActorTypeAgent {
+			if seen.Get(contract.HeaderActorType) != string(contract.ActorTypeAgent) {
 				t.Fatalf("%s: expected X-Catsco-Actor-Type=agent, got %q", actName, seen.Get(contract.HeaderActorType))
 			}
 			if seen.Get(contract.HeaderIsOwner) != "false" {
@@ -881,7 +881,7 @@ func TestActionWakesSleepingDynamicArtifact(t *testing.T) {
 	if !strings.Contains(got.Body, "analysis complete") {
 		t.Fatalf("expected forwarded payload, got %q", got.Body)
 	}
-	if got.Headers.Get(contract.HeaderActorType) != contract.ActorTypeAgent {
+	if got.Headers.Get(contract.HeaderActorType) != string(contract.ActorTypeAgent) {
 		t.Fatalf("expected agent actor type header, got %q", got.Headers.Get(contract.HeaderActorType))
 	}
 	if got.Headers.Get(contract.HeaderUserID) != "user-alice" {

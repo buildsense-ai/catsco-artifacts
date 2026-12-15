@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -39,8 +40,10 @@ func main() {
 		grantKey        = flag.String("grant-key", envOrDefault("ARTIFACT_GRANT_KEY", ""), "AES-256-GCM encryption key material for Session Grants at rest")
 		platformSecret  = flag.String("platform-secret", envOrDefault("ARTIFACT_PLATFORM_SECRET", ""), "HMAC secret for per-Artifact PLATFORM_API_URL authentication")
 		publicBaseURL   = flag.String("public-base-url", envOrDefault("ARTIFACT_PUBLIC_BASE_URL", ""), "optional public base URL for control-plane and Git Smart HTTP URLs")
-		runtimeMode     = flag.String("runtime", envOrDefault("ARTIFACT_RUNTIME", "docker"), "dynamic Artifact runtime driver: docker or none")
-		idleTimeout     = flag.Duration("idle-timeout", 15*time.Minute, "idle auto-sleep window for dynamic Artifacts")
+		runtimeMode      = flag.String("runtime", envOrDefault("ARTIFACT_RUNTIME", "docker"), "dynamic Artifact runtime driver: docker or none")
+		dockerStorageOpt = flag.String("docker-storage-opt", envOrDefault("ARTIFACT_DOCKER_STORAGE_OPT", ""), "optional Docker --storage-opt size cap (e.g. 512m on xfs+pquota)")
+		dataQuotaBytes   = flag.Int64("data-quota-bytes", envInt64OrDefault("ARTIFACT_DATA_QUOTA_BYTES", 1<<30), "persistent /data volume quota per Artifact in bytes (default 1 GiB)")
+		idleTimeout      = flag.Duration("idle-timeout", 15*time.Minute, "idle auto-sleep window for dynamic Artifacts")
 		platformAPIURL  = flag.String("platform-api-url", envOrDefault("ARTIFACT_PLATFORM_API_URL", ""), "host-reachable Platform API URL exposed to containers as PLATFORM_API_URL")
 		enableScheduler = flag.Bool("enable-scheduler", envBoolOrDefault("ARTIFACT_ENABLE_SCHEDULER", true), "enable Cron scheduler for artifact.json schedules[]")
 	)
@@ -123,7 +126,11 @@ func main() {
 	switch strings.ToLower(strings.TrimSpace(*runtimeMode)) {
 	case "docker":
 		dockerDriver := runtime.NewDockerDriver(
-			runtime.DockerConfig{PlatformAPIURL: resolvedPlatformAPI},
+			runtime.DockerConfig{
+				PlatformAPIURL: resolvedPlatformAPI,
+				StorageOptSize: strings.TrimSpace(*dockerStorageOpt),
+				DataQuotaBytes: *dataQuotaBytes,
+			},
 			runtime.SupervisorConfig{IdleTimeout: *idleTimeout},
 		)
 		defer func() { _ = dockerDriver.Close() }()
@@ -141,6 +148,7 @@ func main() {
 		DataDir:        *dataDir,
 		Driver:         driver,
 		Committer:      gitMgr,
+		DataQuotaBytes: *dataQuotaBytes,
 		PlatformAPIURL: resolvedPlatformAPI,
 		PlatformURLBuilder: func(artifactID string) (string, string) {
 			return grantSvc.PlatformURLForArtifact(resolvedPlatformAPI, artifactID), grantSvc.PlatformToken(artifactID)
@@ -210,4 +218,16 @@ func envBoolOrDefault(key string, fallback bool) bool {
 	default:
 		return fallback
 	}
+}
+
+func envInt64OrDefault(key string, fallback int64) int64 {
+	v := strings.TrimSpace(os.Getenv(key))
+	if v == "" {
+		return fallback
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil {
+		return fallback
+	}
+	return n
 }

@@ -53,6 +53,7 @@ type Config struct {
 	Driver             runtime.Driver
 	Committer          SourceCommitter
 	MaxArchiveBytes    int64
+	DataQuotaBytes     int64
 	PlatformAPIURL     string
 	PlatformURLBuilder func(artifactID string) (apiURL, token string)
 }
@@ -65,6 +66,7 @@ type Pipeline struct {
 	driver             runtime.Driver
 	committer          SourceCommitter
 	maxArchiveBytes    int64
+	dataQuotaBytes     int64
 	platformAPIURL     string
 	platformURLBuilder func(artifactID string) (apiURL, token string)
 }
@@ -75,15 +77,94 @@ func NewPipeline(cfg Config) *Pipeline {
 	if maxBytes <= 0 {
 		maxBytes = 64 << 20 // 64 MiB default
 	}
+	dataQuota := cfg.DataQuotaBytes
+	if dataQuota <= 0 {
+		dataQuota = 1 << 30 // 1 GiB default
+	}
 	return &Pipeline{
 		store:              cfg.Store,
 		dataDir:            cfg.DataDir,
 		driver:             cfg.Driver,
 		committer:          cfg.Committer,
 		maxArchiveBytes:    maxBytes,
+		dataQuotaBytes:     dataQuota,
 		platformAPIURL:     strings.TrimSpace(cfg.PlatformAPIURL),
 		platformURLBuilder: cfg.PlatformURLBuilder,
 	}
+}
+
+// StartSpecForRelease builds the runtime.StartSpec needed to launch or
+// rehydrate a persisted dynamic Release.
+func (p *Pipeline) StartSpecForRelease(art contract.Artifact, rel contract.Release) (runtime.StartSpec, error) {
+	manifest, err := contract.ParseManifest([]byte(rel.ManifestJSON))
+	if err != nil {
+		return runtime.StartSpec{}, fmt.Errorf("parse release manifest: %w", err)
+	}
+	dataDir := filepath.Join(p.dataDir, "volumes", art.ID)
+	platformURL, platformToken := p.resolvePlatformAuth(art.ID)
+	return runtime.StartSpec{
+		ArtifactID:       art.ID,
+		Slug:             art.Slug,
+		ReleaseID:        rel.ID,
+		SourceDir:        rel.StoragePath,
+		DataDir:          dataDir,
+		Manifest:         manifest,
+		AlwaysOn:         art.AlwaysOn,
+		PlatformAPIURL:   platformURL,
+		PlatformAPIToken: platformToken,
+	}, nil
+}
+
+// RehydrateRelease registers a single persisted dynamic Release in a sleeping
+// state with the configured RuntimeDriver so subsequent ResolveEndpoint calls
+// cold-wake it transparently.
+func (p *Pipeline) RehydrateRelease(art contract.Artifact, rel contract.Release) error {
+	if p.driver == nil || rel.Mode != contract.HostingModeDynamic {
+		return nil
+	}
+	reg, ok := p.driver.(runtime.SleepingRegistrar)
+	if !ok {
+		return nil
+	}
+	spec, err := p.StartSpecForRelease(art, rel)
+	if err != nil {
+		return err
+	}
+	reg.RegisterSleeping(spec)
+	return nil
+}
+
+// RehydrateDynamicReleases scans all live dynamic Artifacts in the store and
+// registers their live Releases as sleeping instances with the RuntimeDriver so
+// server restarts transparently cold-wake on the first incoming request or
+// scheduled wakeup.
+func (p *Pipeline) RehydrateDynamicReleases(ctx context.Context) error {
+	if p.store == nil || p.driver == nil {
+		return nil
+	}
+	reg, ok := p.driver.(runtime.SleepingRegistrar)
+	if !ok {
+		return nil
+	}
+	arts, err := p.store.ListArtifacts(ctx, store.ListFilter{})
+	if err != nil {
+		return err
+	}
+	for _, art := range arts {
+		if art.Mode != contract.HostingModeDynamic || art.LiveReleaseID == "" {
+			continue
+		}
+		rel, err := p.store.GetRelease(ctx, art.ID, art.LiveReleaseID)
+		if err != nil || rel.Mode != contract.HostingModeDynamic || rel.Status != contract.ReleaseStatusLive {
+			continue
+		}
+		spec, err := p.StartSpecForRelease(art, rel)
+		if err != nil {
+			continue
+		}
+		reg.RegisterSleeping(spec)
+	}
+	return nil
 }
 
 func (p *Pipeline) resolvePlatformAuth(artifactID string) (apiURL, token string) {
@@ -128,6 +209,17 @@ func (p *Pipeline) DeployCommit(ctx context.Context, artifactID, commitSHA strin
 		return contract.Artifact{}, contract.Release{}, err
 	}
 	return p.runRelease(ctx, art, commitSHA, false, extractFn)
+}
+
+// DeploySource populates a Release directory via populateFn (for example from a
+// starter template), validates/builds it, commits the source into bare Git when
+// configured, and promotes the new immutable Release to live traffic.
+func (p *Pipeline) DeploySource(ctx context.Context, artifactID string, populateFn func(destDir string) error) (contract.Artifact, contract.Release, error) {
+	art, err := p.store.GetArtifactByID(ctx, artifactID)
+	if err != nil {
+		return contract.Artifact{}, contract.Release{}, err
+	}
+	return p.runRelease(ctx, art, "", true, populateFn)
 }
 
 func (p *Pipeline) runRelease(
@@ -208,8 +300,16 @@ func (p *Pipeline) runRelease(
 		}
 
 		dataDir := filepath.Join(p.dataDir, "volumes", art.ID)
-		if err := os.MkdirAll(dataDir, 0o755); err != nil {
-			return contract.Artifact{}, rel, fmt.Errorf("prepare persistent data dir: %w", err)
+		if err := p.ensureDataDirWithinQuota(dataDir); err != nil {
+			rel.Status = contract.ReleaseStatusFailed
+			rel.ErrorMessage = err.Error()
+			rel.BuildLog = appendLog(rel.BuildLog, "data quota check failed: "+err.Error())
+			_ = p.store.UpdateRelease(ctx, rel)
+			return contract.Artifact{}, rel, &RuntimeError{
+				Message:   err.Error(),
+				ReleaseID: rel.ID,
+				BuildLog:  rel.BuildLog,
+			}
 		}
 
 		platformURL, platformToken := p.resolvePlatformAuth(art.ID)
@@ -401,4 +501,41 @@ func appendLog(existing, line string) string {
 		return line
 	}
 	return existing + "\n" + line
+}
+
+func (p *Pipeline) ensureDataDirWithinQuota(dataDir string) error {
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		return fmt.Errorf("prepare persistent data dir: %w", err)
+	}
+	if p.dataQuotaBytes <= 0 {
+		return nil
+	}
+	var total int64
+	err := filepath.WalkDir(dataDir, func(_ string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			if errors.Is(walkErr, os.ErrNotExist) {
+				return nil
+			}
+			return walkErr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		info, err := d.Info()
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			return err
+		}
+		total += info.Size()
+		return nil
+	})
+	if err != nil {
+		return fmt.Errorf("measure persistent data dir: %w", err)
+	}
+	if total > p.dataQuotaBytes {
+		return fmt.Errorf("persistent /data quota exceeded (%d > %d bytes)", total, p.dataQuotaBytes)
+	}
+	return nil
 }

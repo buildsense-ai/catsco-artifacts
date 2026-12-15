@@ -1,14 +1,43 @@
 package contract
 
-import "strings"
+import (
+	"errors"
+	"net/url"
+	"path"
+	"strings"
+)
 
-// Additional trusted headers stamped by the Action proxy.
+// ActorType identifies who initiated an inbound request to an Artifact.
+type ActorType string
+
+const (
+	ActorTypeAgent    ActorType = "agent"
+	ActorTypeHuman    ActorType = "human"
+	ActorTypeSchedule ActorType = "schedule"
+)
+
+// ActionAuth declares authentication requirements for a manifest Action.
+type ActionAuth string
+
+const (
+	ActionAuthOptional ActionAuth = "optional"
+	ActionAuthRequired ActionAuth = "required"
+	ActionAuthOwner    ActionAuth = "owner"
+)
+
+// ActionAccess declares read/write/owner semantics for a manifest Action.
+type ActionAccess string
+
+const (
+	ActionAccessRead  ActionAccess = "read"
+	ActionAccessWrite ActionAccess = "write"
+	ActionAccessOwner ActionAccess = "owner"
+)
+
+// Additional trusted headers stamped by the Action proxy and Cron scheduler.
 const (
 	HeaderActorType = "X-Catsco-Actor-Type"
 	HeaderIsOwner   = "X-Catsco-Is-Owner"
-
-	ActorTypeAgent = "agent"
-	ActorTypeHuman = "human"
 )
 
 // ArtifactManifestResponse is the payload for GET /v1/apps/{id}/manifest.
@@ -43,10 +72,10 @@ func (a ActionSpec) IsReadOnly() bool {
 	if a.ReadOnly != nil && !*a.ReadOnly {
 		return false
 	}
-	switch strings.ToLower(strings.TrimSpace(a.Access)) {
-	case "write", "owner":
+	switch ActionAccess(strings.ToLower(strings.TrimSpace(string(a.Access)))) {
+	case ActionAccessWrite, ActionAccessOwner:
 		return false
-	case "read", "read_only", "readonly":
+	case ActionAccessRead, "read_only", "readonly":
 		return true
 	}
 	if a.ReadOnly != nil && *a.ReadOnly {
@@ -67,8 +96,8 @@ func (a ActionSpec) IsWrite() bool {
 
 // RequiresOwner reports whether the Action is restricted to the Artifact owner.
 func (a ActionSpec) RequiresOwner() bool {
-	return strings.EqualFold(strings.TrimSpace(a.Auth), "owner") ||
-		strings.EqualFold(strings.TrimSpace(a.Access), "owner")
+	return strings.EqualFold(strings.TrimSpace(string(a.Auth)), string(ActionAuthOwner)) ||
+		strings.EqualFold(strings.TrimSpace(string(a.Access)), string(ActionAccessOwner))
 }
 
 // RequiresAuth reports whether invoking the Action requires an authenticated Visitor.
@@ -76,10 +105,40 @@ func (a ActionSpec) RequiresAuth() bool {
 	if a.IsWrite() || a.RequiresOwner() {
 		return true
 	}
-	switch strings.ToLower(strings.TrimSpace(a.Auth)) {
-	case "required", "authenticated", "user":
+	switch ActionAuth(strings.ToLower(strings.TrimSpace(string(a.Auth)))) {
+	case ActionAuthRequired, "authenticated", "user":
 		return true
 	default:
 		return false
 	}
+}
+
+// ParseRelativePath validates and cleans a relative HTTP path (optionally with
+// a query string) declared for an Action or Schedule, rejecting absolute URLs,
+// double-slash scheme-relative paths, backslashes, NUL bytes, and ".." traversal.
+func ParseRelativePath(rawPath, label string) (cleanPath string, rawQuery string, err error) {
+	if label == "" {
+		label = "target"
+	}
+	rawPath = strings.TrimSpace(rawPath)
+	if rawPath == "" || !strings.HasPrefix(rawPath, "/") || strings.HasPrefix(rawPath, "//") {
+		return "", "", errors.New(label + " path must start with a single '/'")
+	}
+	if strings.ContainsRune(rawPath, '\\') || strings.ContainsRune(rawPath, '\x00') {
+		return "", "", errors.New(label + " path contains invalid characters")
+	}
+	parsed, err := url.Parse(rawPath)
+	if err != nil || parsed.Scheme != "" || parsed.Host != "" {
+		return "", "", errors.New(label + " path must be relative")
+	}
+	for _, seg := range strings.Split(strings.TrimPrefix(parsed.Path, "/"), "/") {
+		if seg == ".." {
+			return "", "", errors.New(label + " path must not contain '..'")
+		}
+	}
+	cleaned := path.Clean(parsed.Path)
+	if !strings.HasPrefix(cleaned, "/") {
+		return "", "", errors.New(label + " path must stay rooted at '/'")
+	}
+	return cleaned, parsed.RawQuery, nil
 }

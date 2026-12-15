@@ -226,13 +226,20 @@ func (p *EgressProxy) servePlatformBridge(w http.ResponseWriter, r *http.Request
 		return
 	}
 	target := p.platformTarget
+	resolvedPath := r.URL.Path
 	if prefix := strings.TrimRight(target.Path, "/"); prefix != "" {
 		if r.URL.Path == prefix || strings.HasPrefix(r.URL.Path, prefix+"/") {
 			cp := *target
 			cp.Path = ""
 			cp.RawPath = ""
 			target = &cp
+		} else {
+			resolvedPath = prefix + r.URL.Path
 		}
+	}
+	if !isAllowedPlatformCallbackPath(resolvedPath, r.URL.RawPath, r.RequestURI) {
+		http.Error(w, "forbidden platform bridge path", http.StatusForbidden)
+		return
 	}
 	rp := &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
@@ -257,7 +264,7 @@ func (p *EgressProxy) serveProxy(w http.ResponseWriter, r *http.Request) {
 
 func (p *EgressProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	targetAddr := normalizeHostPort(r.Host, "443")
-	conn, status, err := p.dialValidated(r.Context(), targetAddr)
+	conn, status, err := p.dialValidated(r.Context(), targetAddr, false)
 	if err != nil {
 		http.Error(w, err.Error(), status)
 		return
@@ -287,23 +294,7 @@ func (p *EgressProxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		clientReader = io.MultiReader(bufRW.Reader, clientConn)
 	}
 
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		_, _ = io.Copy(conn, clientReader)
-		if tc, ok := conn.(*net.TCPConn); ok {
-			_ = tc.CloseWrite()
-		}
-	}()
-	go func() {
-		defer wg.Done()
-		_, _ = io.Copy(clientConn, conn)
-		if tc, ok := clientConn.(*net.TCPConn); ok {
-			_ = tc.CloseWrite()
-		}
-	}()
-	wg.Wait()
+	relayBidirectional(conn, conn, clientConn, clientReader)
 	_ = conn.Close()
 	_ = clientConn.Close()
 }
@@ -320,7 +311,8 @@ func (p *EgressProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	targetAddr := normalizeHostPort(targetURL.Host, defaultPortForScheme(targetURL.Scheme))
-	resolvedAddr, status, err := p.validateDestination(r.Context(), targetAddr)
+	allowPlatform := isAllowedPlatformCallbackPath(targetURL.Path, targetURL.RawPath, r.RequestURI)
+	resolvedAddr, status, err := p.validateDestination(r.Context(), targetAddr, allowPlatform)
 	if err != nil {
 		http.Error(w, err.Error(), status)
 		return
@@ -355,8 +347,8 @@ func (p *EgressProxy) handleHTTP(w http.ResponseWriter, r *http.Request) {
 	_, _ = io.Copy(w, resp.Body)
 }
 
-func (p *EgressProxy) dialValidated(ctx context.Context, targetAddr string) (net.Conn, int, error) {
-	resolvedAddr, status, err := p.validateDestination(ctx, targetAddr)
+func (p *EgressProxy) dialValidated(ctx context.Context, targetAddr string, allowPlatform bool) (net.Conn, int, error) {
+	resolvedAddr, status, err := p.validateDestination(ctx, targetAddr, allowPlatform)
 	if err != nil {
 		return nil, status, err
 	}
@@ -367,7 +359,7 @@ func (p *EgressProxy) dialValidated(ctx context.Context, targetAddr string) (net
 	return conn, http.StatusOK, nil
 }
 
-func (p *EgressProxy) validateDestination(ctx context.Context, targetAddr string) (string, int, error) {
+func (p *EgressProxy) validateDestination(ctx context.Context, targetAddr string, allowPlatform bool) (string, int, error) {
 	host, port, err := net.SplitHostPort(targetAddr)
 	if err != nil {
 		return "", http.StatusBadRequest, fmt.Errorf("invalid destination address %q", targetAddr)
@@ -377,9 +369,12 @@ func (p *EgressProxy) validateDestination(ctx context.Context, targetAddr string
 		return "", http.StatusBadRequest, errors.New("empty destination host")
 	}
 
-	// Explicit exception: PLATFORM_API_URL is always allowed.
+	// Explicit exception: PLATFORM_API_URL is allowed ONLY for strict platform session callbacks.
 	if p.platformAddr != "" && strings.EqualFold(net.JoinHostPort(host, port), p.platformAddr) {
-		return p.platformAddr, http.StatusOK, nil
+		if allowPlatform {
+			return p.platformAddr, http.StatusOK, nil
+		}
+		return "", http.StatusForbidden, errors.New("egress blocked: only platform session callback paths are allowed")
 	}
 
 	if _, ok := p.allowedPorts[port]; !ok {
@@ -479,4 +474,59 @@ func removeHopByHopHeaders(h http.Header) {
 	} {
 		h.Del(key)
 	}
+}
+
+// isAllowedPlatformCallbackPath restricts container access through the platform
+// bridge strictly to:
+//   - /v1/platform/{artifactID}/{token}/sessions/create
+//   - /v1/platform/{artifactID}/{token}/sessions/inject
+// so untrusted containers cannot reach control-plane endpoints such as
+// /v1/dev/context or /v1/apps.
+func isAllowedPlatformCallbackPath(resolvedPath, rawPath, requestURI string) bool {
+	if strings.Contains(resolvedPath, "\\") || strings.Contains(resolvedPath, "\x00") || strings.Contains(resolvedPath, "..") {
+		return false
+	}
+	rawCheck := strings.ToLower(rawPath + " " + requestURI)
+	if strings.Contains(rawCheck, "..") || strings.Contains(rawCheck, "%2e") || strings.Contains(rawCheck, "%2f") || strings.Contains(rawCheck, "%5c") {
+		return false
+	}
+	if !strings.HasPrefix(resolvedPath, "/") {
+		return false
+	}
+	segs := strings.Split(strings.TrimPrefix(resolvedPath, "/"), "/")
+	if len(segs) != 6 {
+		return false
+	}
+	if segs[0] != "v1" || segs[1] != "platform" || segs[4] != "sessions" {
+		return false
+	}
+	if segs[2] == "" || segs[2] == "." || segs[2] == ".." {
+		return false
+	}
+	if segs[3] == "" || segs[3] == "." || segs[3] == ".." {
+		return false
+	}
+	return segs[5] == "create" || segs[5] == "inject"
+}
+
+// relayBidirectional copies bytes in both directions between two TCP connections
+// and half-closes each write side upon EOF.
+func relayBidirectional(a net.Conn, aReader io.Reader, b net.Conn, bReader io.Reader) {
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(a, bReader)
+		if tc, ok := a.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		_, _ = io.Copy(b, aReader)
+		if tc, ok := b.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+	}()
+	wg.Wait()
 }

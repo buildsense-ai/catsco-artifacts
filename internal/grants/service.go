@@ -183,86 +183,44 @@ func (s *Service) CreateSession(
 		}
 	}
 
-	rec, pErr := s.loadActiveGrant(ctx, artifactID, slug, req.UserID)
+	var out contract.PlatformCreateSessionResponse
+	dedup, pErr := s.executeGrantOp(ctx, artifactID, slug, req.UserID, opCreateSession, req.IdempotencyKey, &out,
+		func(rec store.SessionGrantRecord) *PlatformError {
+			if !rec.Grant.AllowCreateSession {
+				return &PlatformError{
+					Status:   http.StatusForbidden,
+					Code:     "session_create_not_allowed",
+					Message:  "visitor session grant does not permit creating new sessions",
+					GrantURL: s.GrantURL(artifactID, slug, req.UserID),
+				}
+			}
+			return nil
+		},
+		func(ctx context.Context, rec store.SessionGrantRecord) (any, *PlatformError) {
+			res, err := s.hub.CreateSession(ctx, chathub.CreateSessionRequest{
+				GrantToken: rec.GrantToken,
+				ArtifactID: artifactID,
+				UserID:     req.UserID,
+				Title:      strings.TrimSpace(req.Title),
+				Prompt:     strings.TrimSpace(req.Prompt),
+				Metadata:   req.Metadata,
+			})
+			if err != nil {
+				return nil, &PlatformError{
+					Status:  http.StatusBadGateway,
+					Code:    "chathub_error",
+					Message: "failed to create session on chat hub",
+				}
+			}
+			out = contract.PlatformCreateSessionResponse{SessionID: res.SessionID}
+			return out, nil
+		},
+	)
 	if pErr != nil {
 		return contract.PlatformCreateSessionResponse{}, pErr
 	}
-	if !rec.Grant.AllowCreateSession {
-		return contract.PlatformCreateSessionResponse{}, &PlatformError{
-			Status:   http.StatusForbidden,
-			Code:     "session_create_not_allowed",
-			Message:  "visitor session grant does not permit creating new sessions",
-			GrantURL: s.GrantURL(artifactID, slug, req.UserID),
-		}
-	}
-
-	mu := s.lockForGrant(rec.Grant.ID)
-	mu.Lock()
-	defer mu.Unlock()
-
-	if req.IdempotencyKey != "" {
-		if existing, err := s.store.GetGrantInjectionByIdempotencyKey(ctx, rec.Grant.ID, opCreateSession, req.IdempotencyKey); err == nil {
-			var cached contract.PlatformCreateSessionResponse
-			if json.Unmarshal([]byte(existing.ResponseJSON), &cached) == nil {
-				cached.Deduplicated = true
-				return cached, nil
-			}
-		} else if !errors.Is(err, store.ErrNotFound) {
-			return contract.PlatformCreateSessionResponse{}, &PlatformError{
-				Status:  http.StatusInternalServerError,
-				Code:    "store_error",
-				Message: "failed to check idempotency key",
-			}
-		}
-	}
-
-	now := s.now().UTC()
-	if pErr := s.checkGuardrails(ctx, rec.Grant, now); pErr != nil {
-		return contract.PlatformCreateSessionResponse{}, pErr
-	}
-
-	if s.hub == nil {
-		return contract.PlatformCreateSessionResponse{}, &PlatformError{
-			Status:  http.StatusBadGateway,
-			Code:    "chathub_unavailable",
-			Message: "chat hub integration is not configured",
-		}
-	}
-
-	res, err := s.hub.CreateSession(ctx, chathub.CreateSessionRequest{
-		GrantToken: rec.GrantToken,
-		ArtifactID: artifactID,
-		UserID:     req.UserID,
-		Title:      strings.TrimSpace(req.Title),
-		Prompt:     strings.TrimSpace(req.Prompt),
-		Metadata:   req.Metadata,
-	})
-	if err != nil {
-		return contract.PlatformCreateSessionResponse{}, &PlatformError{
-			Status:  http.StatusBadGateway,
-			Code:    "chathub_error",
-			Message: "failed to create session on chat hub",
-		}
-	}
-
-	out := contract.PlatformCreateSessionResponse{
-		SessionID: res.SessionID,
-	}
-	respBytes, _ := json.Marshal(out)
-	if err := s.store.RecordGrantInjection(ctx, store.GrantInjection{
-		GrantID:        rec.Grant.ID,
-		ArtifactID:     artifactID,
-		UserID:         req.UserID,
-		Operation:      opCreateSession,
-		IdempotencyKey: req.IdempotencyKey,
-		ResponseJSON:   string(respBytes),
-		CreatedAt:      now,
-	}); err != nil && !errors.Is(err, store.ErrConflict) {
-		return contract.PlatformCreateSessionResponse{}, &PlatformError{
-			Status:  http.StatusInternalServerError,
-			Code:    "store_error",
-			Message: "failed to record session creation",
-		}
+	if dedup {
+		out.Deduplicated = true
 	}
 	return out, nil
 }
@@ -294,24 +252,77 @@ func (s *Service) InjectMessage(
 		}
 	}
 
-	rec, pErr := s.loadActiveGrant(ctx, artifactID, slug, req.UserID)
+	var out contract.PlatformInjectMessageResponse
+	dedup, pErr := s.executeGrantOp(ctx, artifactID, slug, req.UserID, opInjectMessage, req.IdempotencyKey, &out,
+		nil,
+		func(ctx context.Context, rec store.SessionGrantRecord) (any, *PlatformError) {
+			targetSession := req.SessionID
+			if targetSession == "" {
+				targetSession = rec.Grant.TargetSessionID
+			}
+			res, err := s.hub.InjectMessage(ctx, chathub.InjectMessageRequest{
+				GrantToken: rec.GrantToken,
+				ArtifactID: artifactID,
+				UserID:     req.UserID,
+				SessionID:  targetSession,
+				Message:    req.Message,
+				Metadata:   req.Metadata,
+			})
+			if err != nil {
+				return nil, &PlatformError{
+					Status:  http.StatusBadGateway,
+					Code:    "chathub_error",
+					Message: "failed to inject message into chat hub",
+				}
+			}
+			outSession := res.SessionID
+			if outSession == "" {
+				outSession = targetSession
+			}
+			out = contract.PlatformInjectMessageResponse{
+				MessageID: res.MessageID,
+				SessionID: outSession,
+			}
+			return out, nil
+		},
+	)
 	if pErr != nil {
 		return contract.PlatformInjectMessageResponse{}, pErr
+	}
+	if dedup {
+		out.Deduplicated = true
+	}
+	return out, nil
+}
+
+func (s *Service) executeGrantOp(
+	ctx context.Context,
+	artifactID, slug, userID, operation, idempotencyKey string,
+	cachedOut any,
+	validateGrant func(store.SessionGrantRecord) *PlatformError,
+	dispatch func(context.Context, store.SessionGrantRecord) (any, *PlatformError),
+) (deduplicated bool, pErr *PlatformError) {
+	rec, pErr := s.loadActiveGrant(ctx, artifactID, slug, userID)
+	if pErr != nil {
+		return false, pErr
+	}
+	if validateGrant != nil {
+		if pErr := validateGrant(rec); pErr != nil {
+			return false, pErr
+		}
 	}
 
 	mu := s.lockForGrant(rec.Grant.ID)
 	mu.Lock()
 	defer mu.Unlock()
 
-	if req.IdempotencyKey != "" {
-		if existing, err := s.store.GetGrantInjectionByIdempotencyKey(ctx, rec.Grant.ID, opInjectMessage, req.IdempotencyKey); err == nil {
-			var cached contract.PlatformInjectMessageResponse
-			if json.Unmarshal([]byte(existing.ResponseJSON), &cached) == nil {
-				cached.Deduplicated = true
-				return cached, nil
+	if idempotencyKey != "" {
+		if existing, err := s.store.GetGrantInjectionByIdempotencyKey(ctx, rec.Grant.ID, operation, idempotencyKey); err == nil {
+			if json.Unmarshal([]byte(existing.ResponseJSON), cachedOut) == nil {
+				return true, nil
 			}
 		} else if !errors.Is(err, store.ErrNotFound) {
-			return contract.PlatformInjectMessageResponse{}, &PlatformError{
+			return false, &PlatformError{
 				Status:  http.StatusInternalServerError,
 				Code:    "store_error",
 				Message: "failed to check idempotency key",
@@ -321,63 +332,38 @@ func (s *Service) InjectMessage(
 
 	now := s.now().UTC()
 	if pErr := s.checkGuardrails(ctx, rec.Grant, now); pErr != nil {
-		return contract.PlatformInjectMessageResponse{}, pErr
+		return false, pErr
 	}
-
 	if s.hub == nil {
-		return contract.PlatformInjectMessageResponse{}, &PlatformError{
+		return false, &PlatformError{
 			Status:  http.StatusBadGateway,
 			Code:    "chathub_unavailable",
 			Message: "chat hub integration is not configured",
 		}
 	}
 
-	targetSession := req.SessionID
-	if targetSession == "" {
-		targetSession = rec.Grant.TargetSessionID
+	result, pErr := dispatch(ctx, rec)
+	if pErr != nil {
+		return false, pErr
 	}
 
-	res, err := s.hub.InjectMessage(ctx, chathub.InjectMessageRequest{
-		GrantToken: rec.GrantToken,
-		ArtifactID: artifactID,
-		UserID:     req.UserID,
-		SessionID:  targetSession,
-		Message:    req.Message,
-		Metadata:   req.Metadata,
-	})
-	if err != nil {
-		return contract.PlatformInjectMessageResponse{}, &PlatformError{
-			Status:  http.StatusBadGateway,
-			Code:    "chathub_error",
-			Message: "failed to inject message into chat hub",
-		}
-	}
-
-	outSession := res.SessionID
-	if outSession == "" {
-		outSession = targetSession
-	}
-	out := contract.PlatformInjectMessageResponse{
-		MessageID: res.MessageID,
-		SessionID: outSession,
-	}
-	respBytes, _ := json.Marshal(out)
+	respBytes, _ := json.Marshal(result)
 	if err := s.store.RecordGrantInjection(ctx, store.GrantInjection{
 		GrantID:        rec.Grant.ID,
 		ArtifactID:     artifactID,
-		UserID:         req.UserID,
-		Operation:      opInjectMessage,
-		IdempotencyKey: req.IdempotencyKey,
+		UserID:         userID,
+		Operation:      operation,
+		IdempotencyKey: idempotencyKey,
 		ResponseJSON:   string(respBytes),
 		CreatedAt:      now,
 	}); err != nil && !errors.Is(err, store.ErrConflict) {
-		return contract.PlatformInjectMessageResponse{}, &PlatformError{
+		return false, &PlatformError{
 			Status:  http.StatusInternalServerError,
 			Code:    "store_error",
-			Message: "failed to record message injection",
+			Message: "failed to record grant injection",
 		}
 	}
-	return out, nil
+	return false, nil
 }
 
 func (s *Service) loadActiveGrant(ctx context.Context, artifactID, slug, userID string) (store.SessionGrantRecord, *PlatformError) {
@@ -409,53 +395,53 @@ func (s *Service) loadActiveGrant(ctx context.Context, artifactID, slug, userID 
 }
 
 func (s *Service) checkGuardrails(ctx context.Context, grant contract.SessionGrant, now time.Time) *PlatformError {
-	if grant.BurstLimit > 0 {
-		cnt, oldest, err := s.store.CountGrantInjectionsSince(ctx, grant.ID, now.Add(-s.burstWindow))
-		if err != nil {
-			return &PlatformError{Status: http.StatusInternalServerError, Code: "store_error", Message: "failed to evaluate burst limit"}
+	checks := []struct {
+		limit   int
+		window  time.Duration
+		code    string
+		errMsg  string
+		overMsg string
+	}{
+		{
+			limit:   grant.BurstLimit,
+			window:  s.burstWindow,
+			code:    "burst_limit_exceeded",
+			errMsg:  "failed to evaluate burst limit",
+			overMsg: fmt.Sprintf("burst circuit-breaker tripped: limit of %d injections per %s exceeded", grant.BurstLimit, s.burstWindow),
+		},
+		{
+			limit:   grant.HourlyLimit,
+			window:  time.Hour,
+			code:    "hourly_limit_exceeded",
+			errMsg:  "failed to evaluate hourly budget",
+			overMsg: fmt.Sprintf("hourly session grant budget of %d injections exceeded", grant.HourlyLimit),
+		},
+		{
+			limit:   grant.DailyLimit,
+			window:  24 * time.Hour,
+			code:    "daily_limit_exceeded",
+			errMsg:  "failed to evaluate daily budget",
+			overMsg: fmt.Sprintf("daily session grant budget of %d injections exceeded", grant.DailyLimit),
+		},
+	}
+
+	for _, c := range checks {
+		if c.limit <= 0 {
+			continue
 		}
-		if cnt >= grant.BurstLimit {
+		cnt, oldest, err := s.store.CountGrantInjectionsSince(ctx, grant.ID, now.Add(-c.window))
+		if err != nil {
+			return &PlatformError{Status: http.StatusInternalServerError, Code: "store_error", Message: c.errMsg}
+		}
+		if cnt >= c.limit {
 			return &PlatformError{
 				Status:            http.StatusTooManyRequests,
-				Code:              "burst_limit_exceeded",
-				Message:           fmt.Sprintf("burst circuit-breaker tripped: limit of %d injections per %s exceeded", grant.BurstLimit, s.burstWindow),
-				RetryAfterSeconds: retryAfterSeconds(oldest, s.burstWindow, now),
+				Code:              c.code,
+				Message:           c.overMsg,
+				RetryAfterSeconds: retryAfterSeconds(oldest, c.window, now),
 			}
 		}
 	}
-
-	if grant.HourlyLimit > 0 {
-		const hourWindow = time.Hour
-		cnt, oldest, err := s.store.CountGrantInjectionsSince(ctx, grant.ID, now.Add(-hourWindow))
-		if err != nil {
-			return &PlatformError{Status: http.StatusInternalServerError, Code: "store_error", Message: "failed to evaluate hourly budget"}
-		}
-		if cnt >= grant.HourlyLimit {
-			return &PlatformError{
-				Status:            http.StatusTooManyRequests,
-				Code:              "hourly_limit_exceeded",
-				Message:           fmt.Sprintf("hourly session grant budget of %d injections exceeded", grant.HourlyLimit),
-				RetryAfterSeconds: retryAfterSeconds(oldest, hourWindow, now),
-			}
-		}
-	}
-
-	if grant.DailyLimit > 0 {
-		const dayWindow = 24 * time.Hour
-		cnt, oldest, err := s.store.CountGrantInjectionsSince(ctx, grant.ID, now.Add(-dayWindow))
-		if err != nil {
-			return &PlatformError{Status: http.StatusInternalServerError, Code: "store_error", Message: "failed to evaluate daily budget"}
-		}
-		if cnt >= grant.DailyLimit {
-			return &PlatformError{
-				Status:            http.StatusTooManyRequests,
-				Code:              "daily_limit_exceeded",
-				Message:           fmt.Sprintf("daily session grant budget of %d injections exceeded", grant.DailyLimit),
-				RetryAfterSeconds: retryAfterSeconds(oldest, dayWindow, now),
-			}
-		}
-	}
-
 	return nil
 }
 

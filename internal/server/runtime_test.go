@@ -14,7 +14,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/buildsense-ai/catsco-artifacts/internal/auth"
+	"github.com/buildsense-ai/catsco-artifacts/internal/release"
 	"github.com/buildsense-ai/catsco-artifacts/internal/runtime"
+	"github.com/buildsense-ai/catsco-artifacts/internal/server"
+	"github.com/buildsense-ai/catsco-artifacts/internal/store"
 	"github.com/buildsense-ai/catsco-artifacts/pkg/contract"
 )
 
@@ -117,12 +121,15 @@ func newEchoDynamicProc(spec runtime.StartSpec, attempt int) *httpTestProc {
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"version":     versionTag,
-			"release_id":  spec.ReleaseID,
-			"attempt":     attempt,
-			"user_id":     r.Header.Get(contract.HeaderUserID),
-			"artifact_id": r.Header.Get(contract.HeaderArtifactID),
-			"forged":      r.Header.Get("X-Catsco-Evil"),
+			"version":       versionTag,
+			"release_id":    spec.ReleaseID,
+			"attempt":       attempt,
+			"user_id":       r.Header.Get(contract.HeaderUserID),
+			"artifact_id":   r.Header.Get(contract.HeaderArtifactID),
+			"artifact_slug": r.Header.Get(contract.HeaderArtifactSlug),
+			"forged":        r.Header.Get("X-Catsco-Evil"),
+			"authorization": r.Header.Get("Authorization"),
+			"cookie":        r.Header.Get("Cookie"),
 		})
 	}))
 	return p
@@ -396,5 +403,165 @@ func TestDynamicRuntimeLifecycleThroughHTTPSeam(t *testing.T) {
 	}
 	if _, ok := sup.Status(art.ID, v2.Release.ID); ok {
 		t.Fatalf("expected runtime instance to be removed on Artifact deletion")
+	}
+}
+
+func TestDynamicSubdomainStripsAuthorizationAndCookieHeaders(t *testing.T) {
+	backend := newHTTPTestBackend()
+	sup := runtime.NewSupervisor(backend, runtime.SupervisorConfig{
+		HealthcheckTimeout:  500 * time.Millisecond,
+		HealthcheckInterval: 15 * time.Millisecond,
+		MonitorInterval:     50 * time.Millisecond,
+	})
+	t.Cleanup(func() { _ = sup.Close() })
+
+	h := newTestHarness(t, sup)
+	art := h.createArtifact("alice-token", contract.CreateArtifactRequest{
+		Slug:       "cred-strip-app",
+		Title:      "Credential Strip App",
+		Visibility: contract.VisibilityPublic,
+	})
+
+	archive := makeTarGz(t, map[string]string{
+		"artifact.json": `{"title":"Credential Strip App","start":"node server.js","healthcheck":"/health"}`,
+		"version.txt":   "v1",
+	})
+	depResp := h.deployRaw(art.ID, "alice-token", "application/gzip", archive)
+	if depResp.StatusCode != http.StatusCreated {
+		t.Fatalf("deploy: status %d: %s", depResp.StatusCode, readBody(t, depResp))
+	}
+	depResp.Body.Close()
+
+	// Send both Authorization and Cookie credentials alongside forged X-Catsco-* headers.
+	subResp := h.doSubdomain(http.MethodGet, "cred-strip-app", "/whoami", "bob-token", map[string]string{
+		"Cookie":           "catsco_session=bob-token; other_secret=abc",
+		"X-Catsco-User-Id": "forged-admin",
+		"X-Catsco-Evil":    "spoofed",
+	})
+	if subResp.StatusCode != http.StatusOK {
+		t.Fatalf("subdomain GET: status %d: %s", subResp.StatusCode, readBody(t, subResp))
+	}
+	payload := decodeJSON[map[string]any](t, subResp)
+	if payload["user_id"] != "user-bob" || payload["artifact_id"] != art.ID || payload["artifact_slug"] != art.Slug {
+		t.Fatalf("expected trusted X-Catsco-* headers, got %+v", payload)
+	}
+	if payload["forged"] != "" {
+		t.Fatalf("expected forged X-Catsco-* header stripped, got %q", payload["forged"])
+	}
+	if payload["authorization"] != "" {
+		t.Fatalf("untrusted dynamic container received raw Authorization header: %q", payload["authorization"])
+	}
+	if payload["cookie"] != "" {
+		t.Fatalf("untrusted dynamic container received raw Cookie header: %q", payload["cookie"])
+	}
+}
+
+func TestDynamicColdWakeAcrossServerRestart(t *testing.T) {
+	dataDir := t.TempDir()
+	dbPath := filepath.Join(dataDir, "restart.db")
+
+	newServerStack := func(t *testing.T) (*httptest.Server, *runtime.Supervisor, *httpTestBackend, func()) {
+		t.Helper()
+		st, err := store.OpenSQLite(dbPath)
+		if err != nil {
+			t.Fatalf("OpenSQLite: %v", err)
+		}
+		verifier := auth.NewDevVerifier()
+		verifier.AddUser("alice-token", "user-alice", "Alice")
+		verifier.AddUser("bob-token", "user-bob", "Bob")
+
+		backend := newHTTPTestBackend()
+		sup := runtime.NewSupervisor(backend, runtime.SupervisorConfig{
+			HealthcheckTimeout:  500 * time.Millisecond,
+			HealthcheckInterval: 15 * time.Millisecond,
+			MonitorInterval:     50 * time.Millisecond,
+			IdleTimeout:         10 * time.Second,
+		})
+
+		pipeline := release.NewPipeline(release.Config{
+			Store:   st,
+			DataDir: dataDir,
+			Driver:  sup,
+		})
+		handler := server.New(server.Config{
+			Store:    st,
+			Auth:     verifier,
+			Pipeline: pipeline,
+			Driver:   sup,
+			Domain:   "localhost",
+			Scheme:   "http",
+		})
+		ts := httptest.NewServer(handler)
+		cleanup := func() {
+			ts.Close()
+			_ = sup.Close()
+			_ = st.Close()
+		}
+		return ts, sup, backend, cleanup
+	}
+
+	// Instance 1: create and deploy a dynamic Artifact with an Action.
+	srv1, _, _, close1 := newServerStack(t)
+	h1 := &testHarness{t: t, srv: srv1, domain: "localhost", client: srv1.Client()}
+	art := h1.createArtifact("alice-token", contract.CreateArtifactRequest{
+		Slug:       "restart-wake-app",
+		Title:      "Restart Wake App",
+		Visibility: contract.VisibilityPublic,
+	})
+	archive := makeTarGz(t, map[string]string{
+		"artifact.json": `{
+			"title": "Restart Wake App",
+			"start": "node server.js",
+			"healthcheck": "/health",
+			"actions": [
+				{"name": "ping", "method": "GET", "path": "/api/ping", "access": "read"}
+			]
+		}`,
+		"version.txt": "v1-persisted",
+	})
+	depResp := h1.deployRaw(art.ID, "alice-token", "application/gzip", archive)
+	if depResp.StatusCode != http.StatusCreated {
+		close1()
+		t.Fatalf("deploy v1: status %d: %s", depResp.StatusCode, readBody(t, depResp))
+	}
+	dep := decodeJSON[contract.DeployResponse](t, depResp)
+
+	// Confirm serving on Instance 1, then simulate a full process restart.
+	sub1 := h1.doSubdomain(http.MethodGet, "restart-wake-app", "/", "bob-token", nil)
+	if sub1.StatusCode != http.StatusOK {
+		close1()
+		t.Fatalf("instance 1 subdomain: status %d: %s", sub1.StatusCode, readBody(t, sub1))
+	}
+	sub1.Body.Close()
+	close1()
+
+	// Instance 2: fresh Server + fresh Supervisor opening the SAME SQLite DB and dataDir.
+	srv2, sup2, backend2, close2 := newServerStack(t)
+	defer close2()
+	h2 := &testHarness{t: t, srv: srv2, domain: "localhost", client: srv2.Client()}
+
+	// Before traffic arrives, the rehydrated dynamic Release should be sleeping (not eagerly started).
+	if st, ok := sup2.Status(art.ID, dep.Release.ID); !ok || st.State != runtime.StateSleeping {
+		t.Fatalf("expected rehydrated dynamic release to start in sleeping state, got ok=%v status=%+v", ok, st)
+	}
+
+	// First subdomain HTTP request must transparently cold-wake and succeed with 200 OK.
+	sub2 := h2.doSubdomain(http.MethodGet, "restart-wake-app", "/after-restart", "bob-token", nil)
+	if sub2.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 after server restart cold-wake, got %d: %s", sub2.StatusCode, readBody(t, sub2))
+	}
+	payload := decodeJSON[map[string]any](t, sub2)
+	if payload["version"] != "v1-persisted" || payload["user_id"] != "user-bob" {
+		t.Fatalf("unexpected cold-wake payload after restart: %+v", payload)
+	}
+
+	// Action proxy must also succeed against the woken Release without re-launching.
+	actResp := h2.doJSON(http.MethodPost, "/v1/apps/"+art.ID+"/actions/ping", "bob-token", nil)
+	if actResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 on action after restart, got %d: %s", actResp.StatusCode, readBody(t, actResp))
+	}
+	actResp.Body.Close()
+	if got := backend2.launches[dep.Release.ID]; got != 1 {
+		t.Fatalf("expected exactly 1 launch on instance 2 after cold-wake, got %d", got)
 	}
 }

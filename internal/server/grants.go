@@ -17,7 +17,7 @@ import (
 func (s *Server) registerGrantAndPlatformRoutes() {
 	// Canonical Session Grant management API (shared by standalone UI and CatsCompany).
 	s.api.HandleFunc("POST /v1/apps/{id}/grants", s.handleCreateOrUpdateGrant)
-	s.api.HandleFunc("GET /v1/apps/{id}/grants", s.handleListAppGrants)
+	s.api.HandleFunc("GET /v1/apps/{id}/grants", s.handleListArtifactGrants)
 	s.api.HandleFunc("GET /v1/grants", s.handleListUserGrants)
 	s.api.HandleFunc("PATCH /v1/grants/{grantID}", s.handleUpdateGrant)
 	s.api.HandleFunc("PATCH /v1/apps/{id}/grants/{grantID}", s.handleUpdateGrant)
@@ -31,8 +31,6 @@ func (s *Server) registerGrantAndPlatformRoutes() {
 	// 2. Bearer PLATFORM_API_TOKEN authenticated routes
 	s.api.HandleFunc("POST /v1/platform/sessions/create", s.handlePlatformCreateSession)
 	s.api.HandleFunc("POST /v1/platform/sessions/inject", s.handlePlatformInjectMessage)
-	s.api.HandleFunc("POST /sessions/create", s.handlePlatformCreateSession)
-	s.api.HandleFunc("POST /sessions/inject", s.handlePlatformInjectMessage)
 
 	// Local dev simulated ChatHub inbox read/clear endpoints (only exposed when DevInbox is configured).
 	if s.cfg.DevInbox != nil {
@@ -151,14 +149,9 @@ func (s *Server) handleCreateOrUpdateGrant(w http.ResponseWriter, r *http.Reques
 	writeJSON(w, httpStatus, rec.Grant)
 }
 
-func (s *Server) handleListAppGrants(w http.ResponseWriter, r *http.Request) {
-	ident, err := s.cfg.Auth.Verify(r.Context(), auth.ExtractVerifyRequest(r, ""))
-	if err != nil {
-		writeError(w, http.StatusBadGateway, "auth_error", "failed to verify identity")
-		return
-	}
-	if !ident.Authenticated || ident.UserID == "" {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+func (s *Server) handleListArtifactGrants(w http.ResponseWriter, r *http.Request) {
+	ident, ok := s.requireAuthenticatedVisitor(w, r)
+	if !ok {
 		return
 	}
 
@@ -172,42 +165,29 @@ func (s *Server) handleListAppGrants(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	recs, err := s.cfg.Store.ListSessionGrants(r.Context(), store.GrantFilter{
+	s.writeListedGrants(w, r, store.GrantFilter{
 		ArtifactID: art.ID,
 		UserID:     ident.UserID,
 	})
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "store_error", "failed to list session grants")
-		return
-	}
-
-	out := make([]contract.SessionGrant, 0, len(recs))
-	for _, rec := range recs {
-		out = append(out, rec.Grant)
-	}
-	writeJSON(w, http.StatusOK, contract.ListSessionGrantsResponse{Grants: out})
 }
 
 func (s *Server) handleListUserGrants(w http.ResponseWriter, r *http.Request) {
-	ident, err := s.cfg.Auth.Verify(r.Context(), auth.ExtractVerifyRequest(r, ""))
-	if err != nil {
-		writeError(w, http.StatusBadGateway, "auth_error", "failed to verify identity")
+	ident, ok := s.requireAuthenticatedVisitor(w, r)
+	if !ok {
 		return
 	}
-	if !ident.Authenticated || ident.UserID == "" {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
-		return
-	}
-
-	recs, err := s.cfg.Store.ListSessionGrants(r.Context(), store.GrantFilter{
+	s.writeListedGrants(w, r, store.GrantFilter{
 		ArtifactID: strings.TrimSpace(r.URL.Query().Get("artifact_id")),
 		UserID:     ident.UserID,
 	})
+}
+
+func (s *Server) writeListedGrants(w http.ResponseWriter, r *http.Request, filter store.GrantFilter) {
+	recs, err := s.cfg.Store.ListSessionGrants(r.Context(), filter)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "store_error", "failed to list session grants")
 		return
 	}
-
 	out := make([]contract.SessionGrant, 0, len(recs))
 	for _, rec := range recs {
 		out = append(out, rec.Grant)
@@ -215,33 +195,47 @@ func (s *Server) handleListUserGrants(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, contract.ListSessionGrantsResponse{Grants: out})
 }
 
-func (s *Server) handleUpdateGrant(w http.ResponseWriter, r *http.Request) {
+func (s *Server) requireAuthenticatedVisitor(w http.ResponseWriter, r *http.Request) (auth.Identity, bool) {
 	ident, err := s.cfg.Auth.Verify(r.Context(), auth.ExtractVerifyRequest(r, ""))
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "auth_error", "failed to verify identity")
-		return
+		return auth.Identity{}, false
 	}
 	if !ident.Authenticated || ident.UserID == "" {
 		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
-		return
+		return auth.Identity{}, false
 	}
+	return ident, true
+}
 
+func (s *Server) requireVisitorGrant(w http.ResponseWriter, r *http.Request, forbiddenMsg string) (store.SessionGrantRecord, bool) {
+	ident, ok := s.requireAuthenticatedVisitor(w, r)
+	if !ok {
+		return store.SessionGrantRecord{}, false
+	}
 	rec, err := s.cfg.Store.GetSessionGrantByID(r.Context(), r.PathValue("grantID"))
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "not_found", "session grant not found")
-			return
+			return store.SessionGrantRecord{}, false
 		}
 		writeError(w, http.StatusInternalServerError, "store_error", "failed to load session grant")
-		return
+		return store.SessionGrantRecord{}, false
 	}
-
-	if appID := strings.TrimSpace(r.PathValue("id")); appID != "" && rec.Grant.ArtifactID != appID {
+	if artifactID := strings.TrimSpace(r.PathValue("id")); artifactID != "" && rec.Grant.ArtifactID != artifactID {
 		writeError(w, http.StatusNotFound, "not_found", "session grant not found for this artifact")
-		return
+		return store.SessionGrantRecord{}, false
 	}
 	if rec.Grant.UserID != ident.UserID {
-		writeError(w, http.StatusForbidden, "forbidden", "only the granting visitor can modify this session grant")
+		writeError(w, http.StatusForbidden, "forbidden", forbiddenMsg)
+		return store.SessionGrantRecord{}, false
+	}
+	return rec, true
+}
+
+func (s *Server) handleUpdateGrant(w http.ResponseWriter, r *http.Request) {
+	rec, ok := s.requireVisitorGrant(w, r, "only the granting visitor can modify this session grant")
+	if !ok {
 		return
 	}
 
@@ -300,32 +294,8 @@ func (s *Server) handleUpdateGrant(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteGrant(w http.ResponseWriter, r *http.Request) {
-	ident, err := s.cfg.Auth.Verify(r.Context(), auth.ExtractVerifyRequest(r, ""))
-	if err != nil {
-		writeError(w, http.StatusBadGateway, "auth_error", "failed to verify identity")
-		return
-	}
-	if !ident.Authenticated || ident.UserID == "" {
-		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
-		return
-	}
-
-	rec, err := s.cfg.Store.GetSessionGrantByID(r.Context(), r.PathValue("grantID"))
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "not_found", "session grant not found")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "store_error", "failed to load session grant")
-		return
-	}
-
-	if appID := strings.TrimSpace(r.PathValue("id")); appID != "" && rec.Grant.ArtifactID != appID {
-		writeError(w, http.StatusNotFound, "not_found", "session grant not found for this artifact")
-		return
-	}
-	if rec.Grant.UserID != ident.UserID {
-		writeError(w, http.StatusForbidden, "forbidden", "only the granting visitor can delete this session grant")
+	rec, ok := s.requireVisitorGrant(w, r, "only the granting visitor can delete this session grant")
+	if !ok {
 		return
 	}
 
@@ -355,34 +325,40 @@ func (s *Server) authenticatePlatformArtifact(r *http.Request) (string, bool) {
 	return "", false
 }
 
-func (s *Server) handlePlatformCreateSession(w http.ResponseWriter, r *http.Request) {
+func (s *Server) requirePlatformArtifact(w http.ResponseWriter, r *http.Request) (contract.Artifact, bool) {
 	artifactID, ok := s.authenticatePlatformArtifact(r)
 	if !ok {
 		writeError(w, http.StatusUnauthorized, "invalid_platform_token", "valid per-artifact platform authentication is required")
+		return contract.Artifact{}, false
+	}
+	art, err := s.cfg.Store.GetArtifactByID(r.Context(), artifactID)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "not_found", "artifact not found")
+			return contract.Artifact{}, false
+		}
+		writeError(w, http.StatusInternalServerError, "store_error", "failed to load artifact")
+		return contract.Artifact{}, false
+	}
+	return art, true
+}
+
+func (s *Server) handlePlatformCreateSession(w http.ResponseWriter, r *http.Request) {
+	art, ok := s.requirePlatformArtifact(w, r)
+	if !ok {
 		return
 	}
-
 	var req contract.PlatformCreateSessionRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON request body")
 		return
 	}
-	if bodyArtID := strings.TrimSpace(req.ArtifactID); bodyArtID != "" && bodyArtID != artifactID {
+	if bodyArtID := strings.TrimSpace(req.ArtifactID); bodyArtID != "" && bodyArtID != art.ID {
 		writeError(w, http.StatusForbidden, "artifact_mismatch", "request artifact_id does not match authenticated artifact")
 		return
 	}
 	if strings.TrimSpace(req.IdempotencyKey) == "" {
 		req.IdempotencyKey = strings.TrimSpace(r.Header.Get("Idempotency-Key"))
-	}
-
-	art, err := s.cfg.Store.GetArtifactByID(r.Context(), artifactID)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "not_found", "artifact not found")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "store_error", "failed to load artifact")
-		return
 	}
 
 	resp, pErr := s.grants.CreateSession(r.Context(), art.ID, art.Slug, req)
@@ -399,33 +375,21 @@ func (s *Server) handlePlatformCreateSession(w http.ResponseWriter, r *http.Requ
 }
 
 func (s *Server) handlePlatformInjectMessage(w http.ResponseWriter, r *http.Request) {
-	artifactID, ok := s.authenticatePlatformArtifact(r)
+	art, ok := s.requirePlatformArtifact(w, r)
 	if !ok {
-		writeError(w, http.StatusUnauthorized, "invalid_platform_token", "valid per-artifact platform authentication is required")
 		return
 	}
-
 	var req contract.PlatformInjectMessageRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_json", "invalid JSON request body")
 		return
 	}
-	if bodyArtID := strings.TrimSpace(req.ArtifactID); bodyArtID != "" && bodyArtID != artifactID {
+	if bodyArtID := strings.TrimSpace(req.ArtifactID); bodyArtID != "" && bodyArtID != art.ID {
 		writeError(w, http.StatusForbidden, "artifact_mismatch", "request artifact_id does not match authenticated artifact")
 		return
 	}
 	if strings.TrimSpace(req.IdempotencyKey) == "" {
 		req.IdempotencyKey = strings.TrimSpace(r.Header.Get("Idempotency-Key"))
-	}
-
-	art, err := s.cfg.Store.GetArtifactByID(r.Context(), artifactID)
-	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
-			writeError(w, http.StatusNotFound, "not_found", "artifact not found")
-			return
-		}
-		writeError(w, http.StatusInternalServerError, "store_error", "failed to load artifact")
-		return
 	}
 
 	resp, pErr := s.grants.InjectMessage(r.Context(), art.ID, art.Slug, req)

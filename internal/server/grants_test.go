@@ -591,12 +591,12 @@ func TestSessionGrantIdempotencyBurstBreakerAndUserAdjustableBudgets(t *testing.
 	// Bearer PLATFORM_API_TOKEN route works identically too.
 	higherDaily := 40
 	h.doJSON(http.MethodPatch, "/v1/grants/"+grant.ID, "alice-token", contract.UpdateSessionGrantRequest{DailyLimit: &higherDaily}).Body.Close()
-	bearerResp := h.doPlatformJSON(h.srv.URL+"/sessions/inject", h.grants.PlatformToken(app.ID), nil, contract.PlatformInjectMessageRequest{
+	bearerResp := h.doPlatformJSON(h.srv.URL+"/v1/platform/sessions/inject", h.grants.PlatformToken(app.ID), nil, contract.PlatformInjectMessageRequest{
 		UserID:  "user-alice",
 		Message: "via bearer platform token",
 	})
 	if bearerResp.StatusCode != http.StatusOK {
-		t.Fatalf("bearer /sessions/inject failed: %d: %s", bearerResp.StatusCode, readBody(t, bearerResp))
+		t.Fatalf("bearer /v1/platform/sessions/inject failed: %d: %s", bearerResp.StatusCode, readBody(t, bearerResp))
 	}
 	bearerResp.Body.Close()
 }

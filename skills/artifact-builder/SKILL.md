@@ -157,6 +157,6 @@ artifact-cli call <artifact-id> list_notes --query limit=10
 ```
 
 Starter templates in this repository:
-- `templates/static` — zero-container static web app (`artifact.json` without `start`, `index.html`, `SKILL.md`).
+- `templates/static` — zero-container static Artifact (`artifact.json` without `start`, `index.html`, `SKILL.md`).
 - `templates/node` — zero-dependency Node.js dynamic server (`artifact.json`, `package.json`, `server.js`, `SKILL.md`).
 - `templates/python` — zero-dependency Python 3 dynamic server (`artifact.json`, `server.py`, `SKILL.md`).

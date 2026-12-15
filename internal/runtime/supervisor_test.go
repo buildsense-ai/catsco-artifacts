@@ -715,3 +715,80 @@ func TestSupervisorDataPersistenceAcrossReleasesAndRollback(t *testing.T) {
 		t.Fatalf("expected persisted data after rollback, got %q", string(got))
 	}
 }
+
+func TestSupervisorDefaultHealthcheckPathAndStatus(t *testing.T) {
+	t.Run("defaults to /healthz and accepts 2xx", func(t *testing.T) {
+		backend := newFakeContainerBackend()
+		var probedPaths []string
+		var mu sync.Mutex
+		backend.launchHook = func(spec runtime.StartSpec, _ int) (*fakeProc, error) {
+			p := &fakeProc{running: true}
+			p.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				mu.Lock()
+				probedPaths = append(probedPaths, r.URL.Path)
+				mu.Unlock()
+				if r.URL.Path == "/healthz" {
+					w.WriteHeader(http.StatusOK)
+					return
+				}
+				http.NotFound(w, r)
+			}))
+			return p, nil
+		}
+
+		sup := runtime.NewSupervisor(backend, runtime.SupervisorConfig{
+			HealthcheckTimeout:  300 * time.Millisecond,
+			HealthcheckInterval: 15 * time.Millisecond,
+			MonitorInterval:     50 * time.Millisecond,
+		})
+		t.Cleanup(func() { _ = sup.Close() })
+
+		if _, err := sup.Start(context.Background(), runtime.StartSpec{
+			ArtifactID: "art-default-hc",
+			Slug:       "default-hc",
+			ReleaseID:  "rel-1",
+			DataDir:    t.TempDir(),
+			Manifest:   contract.Manifest{Start: "node server.js"},
+		}); err != nil {
+			t.Fatalf("expected default /healthz 200 to pass, got %v", err)
+		}
+		mu.Lock()
+		gotPaths := append([]string(nil), probedPaths...)
+		mu.Unlock()
+		if len(gotPaths) == 0 || gotPaths[0] != "/healthz" {
+			t.Fatalf("expected default healthcheck path /healthz, got %v", gotPaths)
+		}
+	})
+
+	t.Run("rejects 3xx redirect on healthcheck", func(t *testing.T) {
+		backend := newFakeContainerBackend()
+		backend.launchHook = func(spec runtime.StartSpec, _ int) (*fakeProc, error) {
+			p := &fakeProc{running: true}
+			p.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/healthz" {
+					http.Redirect(w, r, "/login", http.StatusFound)
+					return
+				}
+				http.NotFound(w, r)
+			}))
+			return p, nil
+		}
+
+		sup := runtime.NewSupervisor(backend, runtime.SupervisorConfig{
+			HealthcheckTimeout:  200 * time.Millisecond,
+			HealthcheckInterval: 15 * time.Millisecond,
+			MonitorInterval:     50 * time.Millisecond,
+		})
+		t.Cleanup(func() { _ = sup.Close() })
+
+		if _, err := sup.Start(context.Background(), runtime.StartSpec{
+			ArtifactID: "art-redirect-hc",
+			Slug:       "redirect-hc",
+			ReleaseID:  "rel-1",
+			DataDir:    t.TempDir(),
+			Manifest:   contract.Manifest{Start: "node server.js"},
+		}); err == nil {
+			t.Fatal("expected 302 redirect on healthcheck to be rejected (2xx required)")
+		}
+	})
+}

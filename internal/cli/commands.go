@@ -22,11 +22,13 @@ func runCreate(ctx context.Context, args []string, opts *globalOptions, ioCfg IO
 		title       string
 		description string
 		visibility  string
+		template    string
 	)
 	fs.StringVar(&slug, "slug", "", "unique Artifact subdomain slug")
 	fs.StringVar(&title, "title", "", "Artifact display title")
 	fs.StringVar(&description, "description", "", "Artifact description")
 	fs.StringVar(&visibility, "visibility", string(contract.VisibilityPrivate), "visibility: private, friends, or public")
+	fs.StringVar(&template, "template", "", "optional starter template: static, node, or python")
 
 	pos, err := parseInterspersedFlags(fs, args, ioCfg.Out)
 	if err != nil {
@@ -54,6 +56,7 @@ func runCreate(ctx context.Context, args []string, opts *globalOptions, ioCfg IO
 		Title:       strings.TrimSpace(title),
 		Description: strings.TrimSpace(description),
 		Visibility:  vis,
+		Template:    strings.TrimSpace(template),
 	})
 	if err != nil {
 		return err
@@ -190,7 +193,7 @@ func runLogs(ctx context.Context, args []string, opts *globalOptions, ioCfg IO) 
 	fs := newSubcommandFlagSet("logs", opts)
 
 	var releaseID string
-	fs.StringVar(&releaseID, "release", "", "specific Release ID (defaults to latest deployment)")
+	fs.StringVar(&releaseID, "release", "", "specific Release ID (defaults to latest Release and live runtime logs)")
 
 	pos, err := parseInterspersedFlags(fs, args, ioCfg.Out)
 	if err != nil {
@@ -200,20 +203,62 @@ func runLogs(ctx context.Context, args []string, opts *globalOptions, ioCfg IO) 
 		return &usageError{msg: "usage: artifact-cli logs [flags] <artifact-id>"}
 	}
 	artifactID := strings.TrimSpace(pos[0])
+	releaseID = strings.TrimSpace(releaseID)
 
 	client := newAPIClient(*opts)
-	resp, err := client.GetLogs(ctx, artifactID, releaseID)
+	if releaseID != "" {
+		resp, err := client.GetReleaseLogs(ctx, artifactID, releaseID)
+		if err != nil {
+			return err
+		}
+		if opts.jsonOut {
+			return writeJSONOut(ioCfg.Out, resp)
+		}
+		fmt.Fprintf(ioCfg.Out, "Artifact:  %s\n", resp.ArtifactID)
+		fmt.Fprintf(ioCfg.Out, "Release:   %s (v%d)\n", resp.ReleaseID, resp.Version)
+		fmt.Fprintf(ioCfg.Out, "Mode:      %s\n", resp.Mode)
+		fmt.Fprintf(ioCfg.Out, "Status:    %s\n", resp.Status)
+		if resp.CommitSHA != "" {
+			fmt.Fprintf(ioCfg.Out, "Commit:    %s\n", resp.CommitSHA)
+		}
+		if resp.ErrorMessage != "" {
+			fmt.Fprintf(ioCfg.Out, "Error:     %s\n", resp.ErrorMessage)
+		}
+		if strings.TrimSpace(resp.BuildLog) != "" {
+			fmt.Fprintln(ioCfg.Out, "---")
+			fmt.Fprintln(ioCfg.Out, strings.TrimRight(resp.BuildLog, "\n"))
+		}
+		return nil
+	}
+
+	resp, err := client.GetLogs(ctx, artifactID)
 	if err != nil {
 		return err
 	}
-
 	if opts.jsonOut {
 		return writeJSONOut(ioCfg.Out, resp)
 	}
 	fmt.Fprintf(ioCfg.Out, "Artifact:  %s\n", resp.ArtifactID)
-	fmt.Fprintf(ioCfg.Out, "Release:   %s (v%d)\n", resp.ReleaseID, resp.Version)
-	fmt.Fprintf(ioCfg.Out, "Mode:      %s\n", resp.Mode)
-	fmt.Fprintf(ioCfg.Out, "Status:    %s\n", resp.Status)
+	if resp.ReleaseID != "" {
+		if resp.Version > 0 {
+			fmt.Fprintf(ioCfg.Out, "Release:   %s (v%d)\n", resp.ReleaseID, resp.Version)
+		} else {
+			fmt.Fprintf(ioCfg.Out, "Release:   %s\n", resp.ReleaseID)
+		}
+	}
+	if resp.Mode != "" {
+		fmt.Fprintf(ioCfg.Out, "Mode:      %s\n", resp.Mode)
+	}
+	status := resp.Status
+	if status == "" {
+		status = resp.ReleaseStatus
+	}
+	if status != "" {
+		fmt.Fprintf(ioCfg.Out, "Status:    %s\n", status)
+	}
+	if resp.RuntimeStatus != "" {
+		fmt.Fprintf(ioCfg.Out, "Runtime:   %s\n", resp.RuntimeStatus)
+	}
 	if resp.CommitSHA != "" {
 		fmt.Fprintf(ioCfg.Out, "Commit:    %s\n", resp.CommitSHA)
 	}
@@ -221,8 +266,12 @@ func runLogs(ctx context.Context, args []string, opts *globalOptions, ioCfg IO) 
 		fmt.Fprintf(ioCfg.Out, "Error:     %s\n", resp.ErrorMessage)
 	}
 	if strings.TrimSpace(resp.BuildLog) != "" {
-		fmt.Fprintln(ioCfg.Out, "---")
+		fmt.Fprintln(ioCfg.Out, "--- Build / Startup Log ---")
 		fmt.Fprintln(ioCfg.Out, strings.TrimRight(resp.BuildLog, "\n"))
+	}
+	if strings.TrimSpace(resp.RuntimeLog) != "" {
+		fmt.Fprintln(ioCfg.Out, "--- Runtime Log ---")
+		fmt.Fprintln(ioCfg.Out, strings.TrimRight(resp.RuntimeLog, "\n"))
 	}
 	return nil
 }

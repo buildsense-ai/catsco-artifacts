@@ -19,7 +19,6 @@ import (
 const (
 	defaultTickInterval   = 15 * time.Second
 	defaultRequestTimeout = 30 * time.Second
-	actorTypeSchedule     = "schedule"
 )
 
 // RunResult summarizes one scheduled HTTP wakeup execution.
@@ -162,7 +161,7 @@ func (s *Scheduler) Tick(ctx context.Context) []RunResult {
 			if !cronSched.Matches(bucket) {
 				continue
 			}
-			if !s.claimMinute(runKey, bucket) {
+			if !s.claimMinute(ctx, runKey, art.ID, name, bucket) {
 				continue
 			}
 			due = append(due, dueJob{
@@ -190,6 +189,17 @@ func (s *Scheduler) Tick(ctx context.Context) []RunResult {
 		go func(idx int, j dueJob) {
 			defer wg.Done()
 			res := s.executeJob(ctx, j)
+			errMsg := ""
+			if res.Err != nil {
+				errMsg = res.Err.Error()
+			}
+			_ = s.store.RecordScheduleRun(ctx, store.ScheduleRun{
+				ArtifactID:   j.art.ID,
+				ScheduleName: j.name,
+				LastRunAt:    j.bucket,
+				LastStatus:   res.StatusCode,
+				LastError:    errMsg,
+			})
 			results[idx] = res
 			if s.onRun != nil {
 				s.onRun(res)
@@ -236,7 +246,7 @@ func (s *Scheduler) executeJob(ctx context.Context, j dueJob) RunResult {
 	}
 	req.Header.Set(contract.HeaderArtifactID, j.art.ID)
 	req.Header.Set(contract.HeaderArtifactSlug, j.art.Slug)
-	req.Header.Set(contract.HeaderActorType, actorTypeSchedule)
+	req.Header.Set(contract.HeaderActorType, string(contract.ActorTypeSchedule))
 	req.Header.Set(contract.HeaderScheduleName, j.name)
 
 	resp, err := s.client.Do(req)
@@ -254,13 +264,24 @@ func (s *Scheduler) executeJob(ctx context.Context, j dueJob) RunResult {
 	return res
 }
 
-func (s *Scheduler) claimMinute(key string, bucket time.Time) bool {
+func (s *Scheduler) claimMinute(ctx context.Context, key, artifactID, scheduleName string, bucket time.Time) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if prev, ok := s.lastRun[key]; ok && prev.Equal(bucket) {
 		return false
 	}
+	if persisted, err := s.store.GetScheduleRun(ctx, artifactID, scheduleName); err == nil {
+		if persisted.LastRunAt.UTC().Truncate(time.Minute).Equal(bucket) {
+			s.lastRun[key] = bucket
+			return false
+		}
+	}
 	s.lastRun[key] = bucket
+	_ = s.store.RecordScheduleRun(ctx, store.ScheduleRun{
+		ArtifactID:   artifactID,
+		ScheduleName: scheduleName,
+		LastRunAt:    bucket,
+	})
 	return true
 }
 

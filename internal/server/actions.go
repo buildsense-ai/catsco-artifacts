@@ -122,7 +122,7 @@ func (s *Server) handleInvokeAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	targetPath, targetQuery, err := parseActionTarget(action.Path)
+	targetPath, targetQuery, err := contract.ParseRelativePath(action.Path, "action")
 	if err != nil {
 		writeError(w, http.StatusUnprocessableEntity, "invalid_action_spec", "declared action target path is invalid")
 		return
@@ -143,7 +143,7 @@ func (s *Server) handleInvokeAction(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	endpoint, err := s.cfg.Driver.ResolveEndpoint(r.Context(), art.ID, rel.ID)
+	endpoint, err := s.resolveDynamicEndpoint(r.Context(), art, rel)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "runtime_unavailable", "artifact runtime is unavailable")
 		return
@@ -258,45 +258,21 @@ func findDeclaredAction(actions []contract.ActionSpec, name string) (contract.Ac
 	return contract.ActionSpec{}, false
 }
 
-func parseActionTarget(rawPath string) (cleanPath string, rawQuery string, err error) {
-	rawPath = strings.TrimSpace(rawPath)
-	if rawPath == "" || !strings.HasPrefix(rawPath, "/") || strings.HasPrefix(rawPath, "//") {
-		return "", "", errors.New("action path must start with a single '/'")
-	}
-	if strings.ContainsRune(rawPath, '\\') || strings.ContainsRune(rawPath, '\x00') {
-		return "", "", errors.New("action path contains invalid characters")
-	}
-	parsed, err := url.Parse(rawPath)
-	if err != nil || parsed.Scheme != "" || parsed.Host != "" {
-		return "", "", errors.New("action path must be relative")
-	}
-	for _, seg := range strings.Split(strings.TrimPrefix(parsed.Path, "/"), "/") {
-		if seg == ".." {
-			return "", "", errors.New("action path must not contain '..'")
-		}
-	}
-	cleaned := path.Clean(parsed.Path)
-	if !strings.HasPrefix(cleaned, "/") {
-		return "", "", errors.New("action path must stay rooted at '/'")
-	}
-	return cleaned, parsed.RawQuery, nil
-}
-
-func buildActionUpstreamURL(base *url.URL, actionPath, actionQuery, callerQuery string) *url.URL {
+func buildActionUpstreamURL(base *url.URL, actionPath, actionQuery, visitorQuery string) *url.URL {
 	out := *base
 	basePath := strings.TrimSuffix(base.Path, "/")
 	out.Path = basePath + actionPath
 	out.RawPath = ""
 
 	switch {
-	case actionQuery == "" && callerQuery == "":
+	case actionQuery == "" && visitorQuery == "":
 		out.RawQuery = ""
 	case actionQuery == "":
-		out.RawQuery = callerQuery
-	case callerQuery == "":
+		out.RawQuery = visitorQuery
+	case visitorQuery == "":
 		out.RawQuery = actionQuery
 	default:
-		out.RawQuery = actionQuery + "&" + callerQuery
+		out.RawQuery = actionQuery + "&" + visitorQuery
 	}
 	return &out
 }
@@ -304,7 +280,7 @@ func buildActionUpstreamURL(base *url.URL, actionPath, actionQuery, callerQuery 
 func stampActionCatscoHeaders(h http.Header, art contract.Artifact, ident auth.Identity) {
 	stripCatscoHeaders(h)
 	stampCatscoHeaders(h, art, ident)
-	h.Set(contract.HeaderActorType, contract.ActorTypeAgent)
+	h.Set(contract.HeaderActorType, string(contract.ActorTypeAgent))
 	if ident.Authenticated && ident.UserID != "" && ident.UserID == art.OwnerID {
 		h.Set(contract.HeaderIsOwner, "true")
 	} else {

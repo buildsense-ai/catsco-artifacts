@@ -170,27 +170,71 @@ func TestEgressProxyBlocksPrivateAndAllowsPublicAndPlatformAPI(t *testing.T) {
 		}
 	})
 
-	t.Run("allows PLATFORM_API_URL both through egress proxy and dedicated platform bridge", func(t *testing.T) {
-		// Through proxy directly
-		resp, err := proxiedClient.Get(platformAPI.URL + "/v1/platform/ping")
-		if err != nil {
-			t.Fatalf("platform API via proxy failed: %v", err)
+	t.Run("allows only platform session callback paths through egress proxy and platform bridge", func(t *testing.T) {
+		allowedPaths := []string{
+			"/v1/platform/art_123/deadbeef01/sessions/create",
+			"/v1/platform/art_123/deadbeef01/sessions/inject",
 		}
-		body, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if resp.StatusCode != http.StatusOK || string(body) != "platform-api-ok:/v1/platform/ping" {
-			t.Fatalf("platform API via proxy got %d %q", resp.StatusCode, string(body))
+		for _, p := range allowedPaths {
+			// Through forward proxy
+			resp, err := proxiedClient.Post(platformAPI.URL+p, "application/json", strings.NewReader(`{}`))
+			if err != nil {
+				t.Fatalf("platform API via proxy (%s) failed: %v", p, err)
+			}
+			body, _ := io.ReadAll(resp.Body)
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK || string(body) != "platform-api-ok:"+p {
+				t.Fatalf("platform API via proxy (%s) got %d %q", p, resp.StatusCode, string(body))
+			}
+
+			// Through dedicated PlatformBridgeURL (used by containers on --internal network)
+			bridgeResp, err := http.Post(proxy.PlatformBridgeURL()+p, "application/json", strings.NewReader(`{}`))
+			if err != nil {
+				t.Fatalf("platform API via bridge (%s) failed: %v", p, err)
+			}
+			bridgeBody, _ := io.ReadAll(bridgeResp.Body)
+			bridgeResp.Body.Close()
+			if bridgeResp.StatusCode != http.StatusOK || string(bridgeBody) != "platform-api-ok:"+p {
+				t.Fatalf("platform API via bridge (%s) got %d %q", p, bridgeResp.StatusCode, string(bridgeBody))
+			}
 		}
 
-		// Through dedicated PlatformBridgeURL (used by containers on --internal network)
-		bridgeResp, err := http.Get(proxy.PlatformBridgeURL() + "/v1/platform/inject")
-		if err != nil {
-			t.Fatalf("platform API via bridge failed: %v", err)
+		// Control-plane routes and traversal attempts MUST be rejected on both the
+		// dedicated platform bridge and the forward proxy.
+		blockedPaths := []string{
+			"/",
+			"/healthz",
+			"/v1/dev/context",
+			"/v1/dev/inbox",
+			"/v1/apps",
+			"/v1/grants",
+			"/v1/platform/sessions/inject",
+			"/v1/platform/art_123/deadbeef01/sessions/other",
+			"/v1/platform/art_123/deadbeef01/other",
+			"/v1/platform/art_123/deadbeef01/../../v1/dev/context",
+			"/v1/platform/art_123/deadbeef01/sessions/inject/extra",
+			"/v1/platform//deadbeef01/sessions/inject",
 		}
-		bridgeBody, _ := io.ReadAll(bridgeResp.Body)
-		bridgeResp.Body.Close()
-		if bridgeResp.StatusCode != http.StatusOK || string(bridgeBody) != "platform-api-ok:/v1/platform/inject" {
-			t.Fatalf("platform API via bridge got %d %q", bridgeResp.StatusCode, string(bridgeBody))
+		for _, p := range blockedPaths {
+			bridgeResp, err := http.Get(proxy.PlatformBridgeURL() + p)
+			if err != nil {
+				t.Fatalf("bridge GET %s transport error: %v", p, err)
+			}
+			bridgeBody, _ := io.ReadAll(bridgeResp.Body)
+			bridgeResp.Body.Close()
+			if bridgeResp.StatusCode != http.StatusForbidden && bridgeResp.StatusCode != http.StatusNotFound {
+				t.Fatalf("bridge GET %s: expected 403/404, got %d (%s)", p, bridgeResp.StatusCode, string(bridgeBody))
+			}
+
+			proxyResp, err := proxiedClient.Get(platformAPI.URL + p)
+			if err != nil {
+				t.Fatalf("proxy GET %s transport error: %v", p, err)
+			}
+			proxyBody, _ := io.ReadAll(proxyResp.Body)
+			proxyResp.Body.Close()
+			if proxyResp.StatusCode != http.StatusForbidden && proxyResp.StatusCode != http.StatusNotFound {
+				t.Fatalf("proxy GET %s: expected 403/404, got %d (%s)", p, proxyResp.StatusCode, string(proxyBody))
+			}
 		}
 	})
 }

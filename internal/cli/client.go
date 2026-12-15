@@ -187,13 +187,17 @@ func (c *apiClient) DeployArchive(ctx context.Context, artifactID string, archiv
 	return out, nil
 }
 
-func (c *apiClient) GetLogs(ctx context.Context, artifactID, releaseID string) (contract.ReleaseLogsResponse, error) {
-	var reqPath string
-	if strings.TrimSpace(releaseID) != "" {
-		reqPath = fmt.Sprintf("/v1/apps/%s/releases/%s/logs", url.PathEscape(artifactID), url.PathEscape(strings.TrimSpace(releaseID)))
-	} else {
-		reqPath = fmt.Sprintf("/v1/apps/%s/deployments/latest/logs", url.PathEscape(artifactID))
+func (c *apiClient) GetLogs(ctx context.Context, artifactID string) (contract.LogsResponse, error) {
+	reqPath := fmt.Sprintf("/v1/apps/%s/logs", url.PathEscape(artifactID))
+	var out contract.LogsResponse
+	if err := c.doJSON(ctx, http.MethodGet, reqPath, nil, nil, &out); err != nil {
+		return contract.LogsResponse{}, err
 	}
+	return out, nil
+}
+
+func (c *apiClient) GetReleaseLogs(ctx context.Context, artifactID, releaseID string) (contract.ReleaseLogsResponse, error) {
+	reqPath := fmt.Sprintf("/v1/apps/%s/releases/%s/logs", url.PathEscape(artifactID), url.PathEscape(strings.TrimSpace(releaseID)))
 	var out contract.ReleaseLogsResponse
 	if err := c.doJSON(ctx, http.MethodGet, reqPath, nil, nil, &out); err != nil {
 		return contract.ReleaseLogsResponse{}, err

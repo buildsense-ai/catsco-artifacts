@@ -71,6 +71,15 @@
                 <label for="create-desc">Description</label>
                 <input id="create-desc" name="description" class="input" placeholder="Optional short summary">
               </div>
+              <div class="field">
+                <label for="create-template">Starter Template</label>
+                <select id="create-template" name="template" class="input">
+                  <option value="">Blank (no template)</option>
+                  <option value="static">Static HTML</option>
+                  <option value="node">Node.js (dynamic)</option>
+                  <option value="python">Python 3 (dynamic)</option>
+                </select>
+              </div>
               <div class="field-row">
                 <div class="field grow">
                   <label for="create-visibility">Visibility</label>
@@ -101,7 +110,7 @@
         <div class="panel-header">
           <div>
             <h2>Session Grants</h2>
-            <p class="muted">Revocable permissions granted by the active Visitor to specific Artifacts. Pause freezes injections immediately without losing your destination binding.</p>
+            <p class="muted">Revocable permissions granted by the active Visitor to specific Artifacts. Pause freezes injections immediately without losing your Session Grant configuration.</p>
           </div>
           <button id="refresh-grants-btn" type="button" class="btn btn-secondary btn-compact">Reload</button>
         </div>

@@ -54,15 +54,17 @@ func TestMain(m *testing.M) {
 }
 
 type stubRuntimeDriver struct {
-	mu        sync.Mutex
-	endpoints map[string]string // releaseID -> endpoint URL
-	onStart   func(spec runtime.StartSpec) (runtime.Instance, error)
+	mu          sync.Mutex
+	endpoints   map[string]string // releaseID -> endpoint URL
+	runtimeLogs map[string]string // releaseID -> live container runtime logs
+	onStart     func(spec runtime.StartSpec) (runtime.Instance, error)
 }
 
 func newStubRuntimeDriver(onStart func(spec runtime.StartSpec) (runtime.Instance, error)) *stubRuntimeDriver {
 	return &stubRuntimeDriver{
-		endpoints: make(map[string]string),
-		onStart:   onStart,
+		endpoints:   make(map[string]string),
+		runtimeLogs: make(map[string]string),
+		onStart:     onStart,
 	}
 }
 
@@ -86,6 +88,7 @@ func (d *stubRuntimeDriver) Start(_ context.Context, spec runtime.StartSpec) (ru
 func (d *stubRuntimeDriver) Stop(_ context.Context, _, releaseID string) error {
 	d.mu.Lock()
 	delete(d.endpoints, releaseID)
+	delete(d.runtimeLogs, releaseID)
 	d.mu.Unlock()
 	return nil
 }
@@ -99,6 +102,35 @@ func (d *stubRuntimeDriver) ResolveEndpoint(_ context.Context, _, releaseID stri
 	}
 	return ep, nil
 }
+
+func (d *stubRuntimeDriver) SetRuntimeLogs(releaseID, logs string) {
+	d.mu.Lock()
+	d.runtimeLogs[releaseID] = logs
+	d.mu.Unlock()
+}
+
+func (d *stubRuntimeDriver) Logs(_ context.Context, _, releaseID string) (string, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.runtimeLogs[releaseID], nil
+}
+
+func (d *stubRuntimeDriver) SetAlwaysOn(_ string, _ bool) {}
+
+func (d *stubRuntimeDriver) Status(artifactID, releaseID string) (runtime.InstanceStatus, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if _, ok := d.endpoints[releaseID]; !ok {
+		return runtime.InstanceStatus{}, false
+	}
+	return runtime.InstanceStatus{
+		ArtifactID: artifactID,
+		ReleaseID:  releaseID,
+		State:      runtime.StateRunning,
+	}, true
+}
+
+func (d *stubRuntimeDriver) Close() error { return nil }
 
 type cliTestEnv struct {
 	t      *testing.T
@@ -268,6 +300,26 @@ func TestCLICreateAndList(t *testing.T) {
 	if res.ExitCode == 0 {
 		t.Fatalf("expected non-zero exit code for unauthenticated create, got 0 (stdout=%s)", res.Stdout)
 	}
+
+	// 6. Create from starter template (`--template static`) immediately scaffolds and serves live HTML.
+	tplRes := env.runCLI(map[string]string{
+		"ARTIFACT_SERVER_URL": env.srv.URL,
+		"ARTIFACT_TOKEN":      "alice-token",
+	}, "create", "starter-html", "--title", "Starter HTML", "--visibility", "public", "--template", "static", "--json")
+	if tplRes.ExitCode != 0 {
+		t.Fatalf("create --template static failed (exit=%d): stderr=%s stdout=%s", tplRes.ExitCode, tplRes.Stderr, tplRes.Stdout)
+	}
+	var tplArt contract.Artifact
+	if err := json.Unmarshal([]byte(tplRes.Stdout), &tplArt); err != nil {
+		t.Fatalf("decode create --template json: %v\nstdout=%s", err, tplRes.Stdout)
+	}
+	if tplArt.Mode != contract.HostingModeStatic || tplArt.LiveReleaseID == "" {
+		t.Fatalf("expected live static Artifact from --template static, got %+v", tplArt)
+	}
+	status, body := env.fetchSubdomain(tplArt.Slug, "/", "")
+	if status != http.StatusOK || !strings.Contains(strings.ToLower(body), "<!doctype html>") {
+		t.Fatalf("expected live static template HTML on subdomain, got %d %q", status, body)
+	}
 }
 
 func writeFiles(t *testing.T, root string, files map[string]string) {
@@ -381,13 +433,16 @@ func TestCLIDeployDynamicAndCrashingPreservesLiveRelease(t *testing.T) {
 	t.Cleanup(v1Backend.Close)
 
 	const crashLog = "npm start\nFATAL: missing required env DATABASE_URL\nError: process exited with code 1"
-	driver := newStubRuntimeDriver(func(spec runtime.StartSpec) (runtime.Instance, error) {
+	const liveRuntimeLog = "v1 server ready: listening on :3000\nGET /healthz 200"
+	var driver *stubRuntimeDriver
+	driver = newStubRuntimeDriver(func(spec runtime.StartSpec) (runtime.Instance, error) {
 		if strings.Contains(spec.Manifest.Start, "crash") {
 			return runtime.Instance{
 				ReleaseID: spec.ReleaseID,
 				BuildLog:  crashLog,
 			}, errors.New("container exited before passing healthcheck")
 		}
+		driver.SetRuntimeLogs(spec.ReleaseID, liveRuntimeLog)
 		return runtime.Instance{
 			ReleaseID: spec.ReleaseID,
 			Endpoint:  v1Backend.URL,
@@ -456,6 +511,36 @@ func TestCLIDeployDynamicAndCrashingPreservesLiveRelease(t *testing.T) {
 	status, body = env.fetchSubdomain(art.Slug, "/", "")
 	if status != http.StatusOK || body != "dynamic-v1-ok" {
 		t.Fatalf("live dynamic release was not preserved after crash: got %d %q", status, body)
+	}
+
+	// `artifact-cli logs <id>` (without --release) must surface BOTH the latest failed Release's
+	// build/startup failure log AND the live container's runtime logs + runtime_status.
+	combinedJSONRes := env.runCLI(baseEnv, "logs", art.ID, "--json")
+	if combinedJSONRes.ExitCode != 0 {
+		t.Fatalf("logs --json failed (exit=%d): stderr=%s", combinedJSONRes.ExitCode, combinedJSONRes.Stderr)
+	}
+	var combinedLogs contract.LogsResponse
+	if err := json.Unmarshal([]byte(combinedJSONRes.Stdout), &combinedLogs); err != nil {
+		t.Fatalf("decode combined logs --json: %v\nstdout=%s", err, combinedJSONRes.Stdout)
+	}
+	if combinedLogs.ReleaseID != errEnv.ReleaseID || combinedLogs.ReleaseStatus != contract.ReleaseStatusFailed {
+		t.Fatalf("expected latest failed release %s in combined logs, got %+v", errEnv.ReleaseID, combinedLogs)
+	}
+	if !strings.Contains(combinedLogs.BuildLog, "FATAL: missing required env DATABASE_URL") {
+		t.Fatalf("expected failed build/startup log in combined logs, got %+v", combinedLogs)
+	}
+	if combinedLogs.RuntimeStatus != string(runtime.StateRunning) || !strings.Contains(combinedLogs.RuntimeLog, "v1 server ready: listening on :3000") {
+		t.Fatalf("expected live container runtime_status=running and runtime_log in combined logs, got %+v", combinedLogs)
+	}
+
+	combinedTextRes := env.runCLI(baseEnv, "logs", art.ID)
+	if combinedTextRes.ExitCode != 0 {
+		t.Fatalf("logs text failed (exit=%d): stderr=%s", combinedTextRes.ExitCode, combinedTextRes.Stderr)
+	}
+	for _, want := range []string{errEnv.ReleaseID, "FATAL: missing required env DATABASE_URL", "v1 server ready: listening on :3000", "running"} {
+		if !strings.Contains(combinedTextRes.Stdout, want) {
+			t.Fatalf("expected text logs to contain %q, got:\n%s", want, combinedTextRes.Stdout)
+		}
 	}
 
 	// Fetch exact failure log via `artifact-cli logs <id> --release <failedReleaseID>`.
@@ -751,7 +836,7 @@ func TestCLIInspectAndCallActions(t *testing.T) {
 	if err := json.Unmarshal([]byte(callAdd.Stdout), &addOut); err != nil {
 		t.Fatalf("decode call add_item --json: %v\nstdout=%s", err, callAdd.Stdout)
 	}
-	if addOut.Status != http.StatusCreated || addOut.Data.Created.Name != "oat-milk" || addOut.Data.Created.UserID != "user_alice" || addOut.Data.Created.Actor != contract.ActorTypeAgent || addOut.Data.Idem != "idem-1" {
+	if addOut.Status != http.StatusCreated || addOut.Data.Created.Name != "oat-milk" || addOut.Data.Created.UserID != "user_alice" || addOut.Data.Created.Actor != string(contract.ActorTypeAgent) || addOut.Data.Idem != "idem-1" {
 		t.Fatalf("unexpected call add_item output: %+v", addOut)
 	}
 
