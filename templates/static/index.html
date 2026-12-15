@@ -1,0 +1,125 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Static Scratchpad</title>
+  <style>
+    :root {
+      --bg: #fafafa;
+      --surface: #ffffff;
+      --border: #e5e7eb;
+      --text: #111827;
+      --muted: #6b7280;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", sans-serif;
+      padding: 40px 20px;
+    }
+    .container {
+      max-width: 600px;
+      margin: 0 auto;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 24px;
+    }
+    h1 { margin: 0 0 6px; font-size: 20px; font-weight: 600; }
+    p { margin: 0 0 18px; color: var(--muted); font-size: 14px; }
+    form { display: flex; gap: 8px; margin-bottom: 16px; }
+    input[type="text"] {
+      flex: 1;
+      border: 1px solid #d1d5db;
+      border-radius: 6px;
+      padding: 8px 10px;
+      font: inherit;
+    }
+    button {
+      border: 1px solid #111827;
+      background: #111827;
+      color: #ffffff;
+      border-radius: 6px;
+      padding: 8px 14px;
+      font: inherit;
+      cursor: pointer;
+    }
+    ul { list-style: none; padding: 0; margin: 0; display: flex; flex-direction: column; gap: 8px; }
+    li {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 10px 12px;
+      font-size: 14px;
+    }
+    li.done span { text-decoration: line-through; color: var(--muted); }
+    .ghost {
+      background: transparent;
+      color: var(--muted);
+      border: 1px solid var(--border);
+      padding: 4px 8px;
+      font-size: 12px;
+    }
+  </style>
+</head>
+<body>
+  <main class="container">
+    <h1>Static Scratchpad</h1>
+    <p>Hosted directly as a static Artifact without a container. Items are stored in this Artifact's isolated subdomain browser storage.</p>
+    <form id="item-form">
+      <input id="item-input" type="text" placeholder="Add a checklist item..." required>
+      <button type="submit">Add</button>
+    </form>
+    <ul id="item-list"></ul>
+  </main>
+  <script>
+    const KEY = "catsco_static_starter_items";
+    const listEl = document.getElementById("item-list");
+    const formEl = document.getElementById("item-form");
+    const inputEl = document.getElementById("item-input");
+
+    function load() {
+      try { return JSON.parse(localStorage.getItem(KEY) || "[]"); } catch { return []; }
+    }
+    function save(items) {
+      localStorage.setItem(KEY, JSON.stringify(items));
+    }
+    function render() {
+      const items = load();
+      listEl.innerHTML = "";
+      items.forEach((item, idx) => {
+        const li = document.createElement("li");
+        if (item.done) li.className = "done";
+        const span = document.createElement("span");
+        span.textContent = item.text;
+        span.style.cursor = "pointer";
+        span.onclick = () => { items[idx].done = !items[idx].done; save(items); render(); };
+        const del = document.createElement("button");
+        del.type = "button";
+        del.className = "ghost";
+        del.textContent = "Remove";
+        del.onclick = () => { items.splice(idx, 1); save(items); render(); };
+        li.append(span, del);
+        listEl.appendChild(li);
+      });
+    }
+    formEl.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const text = inputEl.value.trim();
+      if (!text) return;
+      const items = load();
+      items.push({ text, done: false });
+      save(items);
+      inputEl.value = "";
+      render();
+    });
+    render();
+  </script>
+</body>
+</html>

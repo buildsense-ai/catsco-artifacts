@@ -68,9 +68,15 @@ func main() {
 		verifier = auth.NewHTTPVerifier(*authURL, nil)
 	case "dev":
 		dev := auth.NewDevVerifier()
+		dev.AddUser("alice-token", "alice", "Alice")
+		dev.AddUser("bob-token", "bob", "Bob")
+		dev.AddUser("charlie-token", "charlie", "Charlie")
+		dev.AddFriend("alice", "bob")
+		dev.AddFriend("bob", "alice")
 		dev.AddUser("dev-token", "dev-user", "Dev User")
 		dev.AddUser("friend-token", "friend-user", "Friend User")
 		dev.AddFriend("dev-user", "friend-user")
+		dev.AddFriend("friend-user", "dev-user")
 		verifier = dev
 	default:
 		log.Fatalf("unsupported --auth-mode %q (expected dev or http)", *authMode)

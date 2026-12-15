@@ -93,6 +93,7 @@ func (s *Server) registerRoutes() {
 	s.registerGitAndReleaseRoutes()
 	s.registerActionRoutes()
 	s.registerGrantAndPlatformRoutes()
+	s.registerWebUIAndDevRoutes()
 }
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {

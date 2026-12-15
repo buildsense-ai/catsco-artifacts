@@ -139,3 +139,22 @@ type DevInboxResponse struct {
 	Sessions []DevSession `json:"sessions"`
 	Messages []DevMessage `json:"messages"`
 }
+
+// DevAccount describes a simulated Visitor account registered in local dev mode.
+type DevAccount struct {
+	UserID      string   `json:"user_id"`
+	DisplayName string   `json:"display_name"`
+	Token       string   `json:"token"`
+	Friends     []string `json:"friends,omitempty"`
+}
+
+// DevContextResponse is the payload for GET /v1/dev/context (exposed only when
+// local dev auth or the local dev ChatHub inbox is active).
+type DevContextResponse struct {
+	DevMode      bool         `json:"dev_mode"`
+	AuthDevMode  bool         `json:"auth_dev_mode"`
+	InboxEnabled bool         `json:"inbox_enabled"`
+	Domain       string       `json:"domain"`
+	Scheme       string       `json:"scheme"`
+	Accounts     []DevAccount `json:"accounts,omitempty"`
+}
