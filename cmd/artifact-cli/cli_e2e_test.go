@@ -103,10 +103,10 @@ func (d *stubRuntimeDriver) ResolveEndpoint(_ context.Context, _, releaseID stri
 type cliTestEnv struct {
 	t      *testing.T
 	srv    *httptest.Server
-	driver *stubRuntimeDriver
+	driver runtime.Driver
 }
 
-func newCLITestEnv(t *testing.T, driver *stubRuntimeDriver) *cliTestEnv {
+func newCLITestEnv(t *testing.T, driver runtime.Driver) *cliTestEnv {
 	t.Helper()
 	dataDir := t.TempDir()
 	st, err := store.OpenSQLite(filepath.Join(dataDir, "test.db"))
