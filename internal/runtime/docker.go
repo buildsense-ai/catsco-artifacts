@@ -179,12 +179,12 @@ type DockerBackend struct {
 	mu            sync.Mutex
 	initialized   bool
 	closed        bool
-	internalNet   string
 	gatewayName   string
 	gatewayAddr   string // host loopback 127.0.0.1:<port> for ingress CONNECT tunnel
 	egressProxy   *EgressProxy
 	forwarders    map[string]net.Listener // containerName -> local loopback forwarder
 	containers    map[string]struct{}     // tracked managed Artifact containers
+	containerNets map[string]string       // containerName -> dedicated per-container --internal network
 	platformPath  string
 }
 
@@ -229,13 +229,13 @@ func NewDockerBackend(cfg DockerConfig) *DockerBackend {
 
 	shortID := strings.ReplaceAll(uuid.NewString(), "-", "")[:8]
 	return &DockerBackend{
-		cfg:          cfg,
-		instanceID:   shortID,
-		internalNet:  cfg.NetworkPrefix + "-" + shortID,
-		gatewayName:  "catsco-gw-" + shortID,
-		forwarders:   make(map[string]net.Listener),
-		containers:   make(map[string]struct{}),
-		platformPath: platformPath,
+		cfg:           cfg,
+		instanceID:    shortID,
+		gatewayName:   "catsco-gw-" + shortID,
+		forwarders:    make(map[string]net.Listener),
+		containers:    make(map[string]struct{}),
+		containerNets: make(map[string]string),
+		platformPath:  platformPath,
 	}
 }
 
@@ -290,8 +290,10 @@ func (d *DockerBackend) Build(ctx context.Context, spec StartSpec) (BuildResult,
 	}, nil
 }
 
-// Launch starts an isolated container on the --internal network and opens a
-// local loopback TCP forwarder tunneled through the shared gateway container.
+// Launch starts an isolated container on its own dedicated --internal network
+// (shared only with the gateway container so sibling Artifacts have zero L2/L3
+// path to one another) and opens a local loopback TCP forwarder tunneled
+// through the gateway container.
 func (d *DockerBackend) Launch(ctx context.Context, spec StartSpec, build BuildResult) (Handle, error) {
 	if err := d.ensureNetworkAndGateway(ctx, spec.PlatformAPIURL); err != nil {
 		return Handle{}, err
@@ -303,13 +305,30 @@ func (d *DockerBackend) Launch(ctx context.Context, spec StartSpec, build BuildR
 		sanitizeDockerToken(spec.ReleaseID, 12),
 		nonce,
 	)
+	containerNet := fmt.Sprintf("%s-%s-%s", d.cfg.NetworkPrefix, d.instanceID, nonce)
 
-	args, err := d.buildRunArgs(containerName, d.internalNet, build.ImageID, spec)
+	args, err := d.buildRunArgs(containerName, containerNet, build.ImageID, spec)
 	if err != nil {
 		return Handle{}, err
 	}
 
+	cleanupLaunch := func() {
+		bg := context.Background()
+		_, _ = d.runDocker(bg, "rm", "-f", containerName)
+		_, _ = d.runDocker(bg, "network", "disconnect", "-f", containerNet, d.gatewayName)
+		_, _ = d.runDocker(bg, "network", "rm", containerNet)
+	}
+
+	if out, err := d.runDocker(ctx, "network", "create", "--internal", containerNet); err != nil {
+		return Handle{}, fmt.Errorf("create isolated docker network %s: %w (%s)", containerNet, err, strings.TrimSpace(out))
+	}
+	if out, err := d.runDocker(ctx, "network", "connect", "--alias", gatewayAlias, containerNet, d.gatewayName); err != nil {
+		cleanupLaunch()
+		return Handle{}, fmt.Errorf("connect gateway to isolated network %s: %w (%s)", containerNet, err, strings.TrimSpace(out))
+	}
+
 	if out, err := d.runDocker(ctx, args...); err != nil {
+		cleanupLaunch()
 		return Handle{}, fmt.Errorf("docker run %s failed: %w (%s)", containerName, err, strings.TrimSpace(out))
 	}
 
@@ -320,12 +339,13 @@ func (d *DockerBackend) Launch(ctx context.Context, spec StartSpec, build BuildR
 
 	ln, endpoint, err := d.startLocalForwarder(containerName, port)
 	if err != nil {
-		_, _ = d.runDocker(context.Background(), "rm", "-f", containerName)
+		cleanupLaunch()
 		return Handle{}, err
 	}
 
 	d.mu.Lock()
 	d.containers[containerName] = struct{}{}
+	d.containerNets[containerName] = containerNet
 	d.forwarders[containerName] = ln
 	d.mu.Unlock()
 
@@ -348,7 +368,8 @@ func (d *DockerBackend) Stop(ctx context.Context, handle Handle) error {
 	return err
 }
 
-// Remove force-removes the container and cleans up any remaining forwarder.
+// Remove force-removes the container, tears down its dedicated --internal
+// network, and cleans up any remaining forwarder.
 func (d *DockerBackend) Remove(ctx context.Context, handle Handle) error {
 	if handle.ID == "" {
 		return nil
@@ -356,10 +377,18 @@ func (d *DockerBackend) Remove(ctx context.Context, handle Handle) error {
 	d.closeForwarder(handle.ID)
 	d.mu.Lock()
 	delete(d.containers, handle.ID)
+	containerNet := d.containerNets[handle.ID]
+	delete(d.containerNets, handle.ID)
+	gatewayName := d.gatewayName
 	d.mu.Unlock()
+
 	_, err := d.runDocker(ctx, "rm", "-f", handle.ID)
 	if err != nil && isNoSuchContainer(err) {
-		return nil
+		err = nil
+	}
+	if containerNet != "" {
+		_, _ = d.runDocker(ctx, "network", "disconnect", "-f", containerNet, gatewayName)
+		_, _ = d.runDocker(ctx, "network", "rm", containerNet)
 	}
 	return err
 }
@@ -405,8 +434,9 @@ func (d *DockerBackend) Inspect(ctx context.Context, handle Handle) (ProcessStat
 	}, nil
 }
 
-// Close tears down all managed Artifact containers, the shared gateway
-// container, the --internal Docker network, and the host EgressProxy.
+// Close tears down all managed Artifact containers, their per-container
+// --internal Docker networks, the shared gateway container, and the host
+// EgressProxy.
 func (d *DockerBackend) Close() error {
 	d.mu.Lock()
 	if d.closed {
@@ -418,18 +448,22 @@ func (d *DockerBackend) Close() error {
 	for name := range d.containers {
 		containers = append(containers, name)
 	}
+	nets := make([]string, 0, len(d.containerNets))
+	for _, netName := range d.containerNets {
+		nets = append(nets, netName)
+	}
 	for name, ln := range d.forwarders {
 		_ = ln.Close()
 		delete(d.forwarders, name)
 	}
 	d.containers = make(map[string]struct{})
+	d.containerNets = make(map[string]string)
 	initDone := d.initialized
 	gatewayName := d.gatewayName
-	internalNet := d.internalNet
 	egressProxy := d.egressProxy
 	d.mu.Unlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
 
 	for _, name := range containers {
@@ -437,7 +471,9 @@ func (d *DockerBackend) Close() error {
 	}
 	if initDone {
 		_, _ = d.runDocker(ctx, "rm", "-f", gatewayName)
-		_, _ = d.runDocker(ctx, "network", "rm", internalNet)
+	}
+	for _, netName := range nets {
+		_, _ = d.runDocker(ctx, "network", "rm", netName)
 	}
 	if egressProxy != nil {
 		_ = egressProxy.Close()
@@ -476,13 +512,7 @@ func (d *DockerBackend) ensureNetworkAndGateway(ctx context.Context, specPlatfor
 
 	cleanupOnErr := func() {
 		_, _ = d.runDocker(context.Background(), "rm", "-f", d.gatewayName)
-		_, _ = d.runDocker(context.Background(), "network", "rm", d.internalNet)
 		_ = proxy.Close()
-	}
-
-	if out, err := d.runDocker(ctx, "network", "create", "--internal", "-o", "com.docker.network.bridge.enable_icc=false", d.internalNet); err != nil {
-		cleanupOnErr()
-		return fmt.Errorf("create isolated docker network %s: %w (%s)", d.internalNet, err, strings.TrimSpace(out))
 	}
 
 	gwArgs := []string{
@@ -505,11 +535,6 @@ func (d *DockerBackend) ensureNetworkAndGateway(ctx context.Context, specPlatfor
 	if out, err := d.runDocker(ctx, gwArgs...); err != nil {
 		cleanupOnErr()
 		return fmt.Errorf("start egress gateway container %s: %w (%s)", d.gatewayName, err, strings.TrimSpace(out))
-	}
-
-	if out, err := d.runDocker(ctx, "network", "connect", "--alias", gatewayAlias, d.internalNet, d.gatewayName); err != nil {
-		cleanupOnErr()
-		return fmt.Errorf("connect gateway to internal network: %w (%s)", err, strings.TrimSpace(out))
 	}
 
 	portOut, err := d.runDocker(ctx, "port", d.gatewayName, fmt.Sprintf("%d/tcp", gatewayIngressPort))

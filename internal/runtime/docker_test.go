@@ -221,7 +221,8 @@ func TestDockerBackendLaunchAppliesIsolationCapsAndTunnelsThroughGateway(t *test
 	recorded := append([][]string(nil), commands...)
 	mu.Unlock()
 
-	// 1. Network creation must isolate containers with --internal AND enable_icc=false.
+	// 1. Network creation must isolate each Artifact container on its own dedicated
+	//    --internal bridge network connected only to the gateway container.
 	var netCreateArgs []string
 	var artRunArgs []string
 	for _, cmd := range recorded {
@@ -238,7 +239,8 @@ func TestDockerBackendLaunchAppliesIsolationCapsAndTunnelsThroughGateway(t *test
 	if !slices.Contains(netCreateArgs, "--internal") {
 		t.Fatalf("expected --internal on docker network create, got %v", netCreateArgs)
 	}
-	assertFlagPair(t, netCreateArgs, "-o", "com.docker.network.bridge.enable_icc=false")
+	createdNet := netCreateArgs[len(netCreateArgs)-1]
+	assertFlagPair(t, artRunArgs, "--network", createdNet)
 
 	// 2. Artifact container run args must enforce read-only rootfs, CPU/mem/PID/tmpfs/storage caps,
 	//    persistent /data bind mount, and per-Artifact PLATFORM_API_URL + token.
