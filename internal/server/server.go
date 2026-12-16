@@ -682,6 +682,17 @@ func (s *Server) serveArtifactSubdomain(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
+	// Dev-only subdomain identity handoff: browsers do not share localhost cookies
+	// with *.artifact.localhost, so in --auth-mode=dev the management UI can open
+	// a subdomain via /__catsco_dev_login?token=... to seed the subdomain cookie
+	// and redirect immediately to /. Disabled completely outside DevVerifier.
+	if r.Method == http.MethodGet && r.URL.Path == "/__catsco_dev_login" {
+		if dev, ok := s.cfg.Auth.(*auth.DevVerifier); ok {
+			s.handleSubdomainDevLogin(w, r, dev)
+			return
+		}
+	}
+
 	ident, err := s.cfg.Auth.Verify(r.Context(), auth.ExtractVerifyRequest(r, art.OwnerID))
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "auth_error", "failed to verify visitor identity")
@@ -717,6 +728,46 @@ func (s *Server) serveArtifactSubdomain(w http.ResponseWriter, r *http.Request, 
 	default:
 		writeError(w, http.StatusInternalServerError, "invalid_mode", "unsupported artifact hosting mode")
 	}
+}
+
+func (s *Server) handleSubdomainDevLogin(w http.ResponseWriter, r *http.Request, dev *auth.DevVerifier) {
+	token := strings.TrimSpace(r.URL.Query().Get("token"))
+	next := sanitizeDevRedirectPath(r.URL.Query().Get("next"))
+	if token == "" {
+		http.SetCookie(w, &http.Cookie{
+			Name:     auth.DevSessionCookieName,
+			Value:    "",
+			Path:     "/",
+			MaxAge:   -1,
+			HttpOnly: true,
+			SameSite: http.SameSiteLaxMode,
+		})
+		http.Redirect(w, r, next, http.StatusFound)
+		return
+	}
+
+	ident, err := dev.Verify(r.Context(), auth.VerifyRequest{BearerToken: token})
+	if err != nil || !ident.Authenticated {
+		writeError(w, http.StatusUnauthorized, "invalid_dev_token", "unknown local dev account token")
+		return
+	}
+
+	http.SetCookie(w, &http.Cookie{
+		Name:     auth.DevSessionCookieName,
+		Value:    token,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+	})
+	http.Redirect(w, r, next, http.StatusFound)
+}
+
+func sanitizeDevRedirectPath(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || !strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, "//") || strings.ContainsAny(trimmed, "\r\n\\") {
+		return "/"
+	}
+	return trimmed
 }
 
 func (s *Server) resolveDynamicEndpoint(ctx context.Context, art contract.Artifact, rel contract.Release) (string, error) {

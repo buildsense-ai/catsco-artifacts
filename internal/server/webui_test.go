@@ -389,3 +389,151 @@ func TestManagementUIDevWorkflowEndToEnd(t *testing.T) {
 		t.Fatalf("DELETE /v1/grants/%s status = %d, want 204", grant.ID, delGrantResp.StatusCode)
 	}
 }
+
+func TestSubdomainDevLoginHandoffAndProdIsolation(t *testing.T) {
+	h := newTestHarness(t, nil)
+
+	// Create and deploy a private static Artifact owned by alice.
+	createResp := h.doJSON(http.MethodPost, "/v1/apps", "alice-token", contract.CreateArtifactRequest{
+		Slug:       "private-dev-handoff",
+		Title:      "Private Dev Handoff",
+		Visibility: contract.VisibilityPrivate,
+	})
+	if createResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create private artifact status = %d, want 201", createResp.StatusCode)
+	}
+	art := decodeJSON[contract.Artifact](t, createResp)
+
+	archive := makeTarGz(t, map[string]string{
+		"index.html": "<html><body>private-alice-only</body></html>",
+	})
+	depReq, _ := http.NewRequest(http.MethodPost, h.srv.URL+"/v1/apps/"+art.ID+"/deploy", strings.NewReader(string(archive)))
+	depReq.Header.Set("Authorization", "Bearer alice-token")
+	depReq.Header.Set("Content-Type", "application/gzip")
+	depResp, err := h.client.Do(depReq)
+	if err != nil {
+		t.Fatalf("deploy private artifact: %v", err)
+	}
+	_ = depResp.Body.Close()
+	if depResp.StatusCode != http.StatusCreated {
+		t.Fatalf("deploy status = %d, want 201", depResp.StatusCode)
+	}
+
+	noRedirect := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	// 1. Valid dev token sets HttpOnly catsco_session cookie and redirects to /.
+	loginReq, _ := http.NewRequest(http.MethodGet, h.srv.URL+"/__catsco_dev_login?token=alice-token&next=https://evil.example/", nil)
+	loginReq.Host = "private-dev-handoff.artifact.localhost"
+	loginResp, err := noRedirect.Do(loginReq)
+	if err != nil {
+		t.Fatalf("GET /__catsco_dev_login: %v", err)
+	}
+	_ = loginResp.Body.Close()
+	if loginResp.StatusCode != http.StatusFound {
+		t.Fatalf("dev login status = %d, want 302", loginResp.StatusCode)
+	}
+	if loc := loginResp.Header.Get("Location"); loc != "/" {
+		t.Fatalf("expected open-redirect sanitized to /, got %q", loc)
+	}
+	var sessionCookie *http.Cookie
+	for _, c := range loginResp.Cookies() {
+		if c.Name == "catsco_session" {
+			sessionCookie = c
+		}
+	}
+	if sessionCookie == nil || sessionCookie.Value != "alice-token" || !sessionCookie.HttpOnly {
+		t.Fatalf("expected HttpOnly catsco_session=alice-token cookie, got %+v", sessionCookie)
+	}
+
+	// Following with that subdomain cookie grants access to the private Artifact.
+	subReq, _ := http.NewRequest(http.MethodGet, h.srv.URL+"/", nil)
+	subReq.Host = "private-dev-handoff.artifact.localhost"
+	subReq.AddCookie(sessionCookie)
+	subResp, err := noRedirect.Do(subReq)
+	if err != nil {
+		t.Fatalf("GET / with dev cookie: %v", err)
+	}
+	body, _ := io.ReadAll(subResp.Body)
+	_ = subResp.Body.Close()
+	if subResp.StatusCode != http.StatusOK || !strings.Contains(string(body), "private-alice-only") {
+		t.Fatalf("expected private artifact content with dev cookie, got %d %q", subResp.StatusCode, string(body))
+	}
+
+	// 2. Empty token clears the subdomain cookie (Anonymous mode) and redirects to /.
+	clearReq, _ := http.NewRequest(http.MethodGet, h.srv.URL+"/__catsco_dev_login?token=", nil)
+	clearReq.Host = "private-dev-handoff.artifact.localhost"
+	clearResp, err := noRedirect.Do(clearReq)
+	if err != nil {
+		t.Fatalf("GET /__catsco_dev_login?token=: %v", err)
+	}
+	_ = clearResp.Body.Close()
+	if clearResp.StatusCode != http.StatusFound {
+		t.Fatalf("dev logout status = %d, want 302", clearResp.StatusCode)
+	}
+	var cleared *http.Cookie
+	for _, c := range clearResp.Cookies() {
+		if c.Name == "catsco_session" {
+			cleared = c
+		}
+	}
+	if cleared == nil || cleared.MaxAge >= 0 {
+		t.Fatalf("expected expired catsco_session cookie, got %+v", cleared)
+	}
+
+	// 3. Invalid dev token is rejected with 401 and sets no cookie.
+	badReq, _ := http.NewRequest(http.MethodGet, h.srv.URL+"/__catsco_dev_login?token=bogus", nil)
+	badReq.Host = "private-dev-handoff.artifact.localhost"
+	badResp, err := noRedirect.Do(badReq)
+	if err != nil {
+		t.Fatalf("GET /__catsco_dev_login?token=bogus: %v", err)
+	}
+	_ = badResp.Body.Close()
+	if badResp.StatusCode != http.StatusUnauthorized || len(badResp.Cookies()) != 0 {
+		t.Fatalf("expected 401 with no cookies for bogus dev token, got %d cookies=%v", badResp.StatusCode, badResp.Cookies())
+	}
+
+	// 4. Production verifier never honors /__catsco_dev_login.
+	prodDataDir := t.TempDir()
+	prodStore, err := store.OpenSQLite(filepath.Join(prodDataDir, "prod.db"))
+	if err != nil {
+		t.Fatalf("open prod sqlite: %v", err)
+	}
+	t.Cleanup(func() { _ = prodStore.Close() })
+	if _, err := prodStore.CreateArtifact(context.Background(), contract.Artifact{
+		ID:         "art_prod_1",
+		Slug:       "prod-private",
+		OwnerID:    "alice",
+		Title:      "Prod Private",
+		Visibility: contract.VisibilityPrivate,
+	}); err != nil {
+		t.Fatalf("seed prod artifact: %v", err)
+	}
+	prodPipe := release.NewPipeline(release.Config{
+		Store:   prodStore,
+		DataDir: prodDataDir,
+	})
+	prodSrv := server.New(server.Config{
+		Domain:   "localhost",
+		Scheme:   "http",
+		Store:    prodStore,
+		Auth:     prodOnlyVerifier{},
+		Pipeline: prodPipe,
+	})
+	prodTS := httptest.NewServer(prodSrv)
+	t.Cleanup(prodTS.Close)
+
+	prodReq, _ := http.NewRequest(http.MethodGet, prodTS.URL+"/__catsco_dev_login?token=alice-token", nil)
+	prodReq.Host = "prod-private.artifact.localhost"
+	prodResp, err := noRedirect.Do(prodReq)
+	if err != nil {
+		t.Fatalf("prod /__catsco_dev_login: %v", err)
+	}
+	_ = prodResp.Body.Close()
+	if prodResp.StatusCode != http.StatusUnauthorized || len(prodResp.Cookies()) != 0 {
+		t.Fatalf("expected production server to reject /__catsco_dev_login with 401 and no cookies, got %d cookies=%v", prodResp.StatusCode, prodResp.Cookies())
+	}
+}

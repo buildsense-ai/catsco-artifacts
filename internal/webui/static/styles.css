@@ -533,10 +533,32 @@ html, body {
   word-break: break-all;
 }
 
+.meta-item-full {
+  grid-column: 1 / -1;
+}
+
+.meta-url-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+
+.meta-url-link {
+  word-break: normal;
+  overflow-wrap: anywhere;
+}
+
 .meta-value a {
   color: var(--text);
   text-decoration: underline;
   text-underline-offset: 2px;
+}
+
+.meta-url-row .btn {
+  text-decoration: none;
 }
 
 .settings-bar {
