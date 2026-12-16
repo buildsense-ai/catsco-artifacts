@@ -116,7 +116,7 @@ The edge gateway strips all client-supplied `X-Catsco-*` headers on ingress and 
 ```
 
 - **`actions[]`**: `method` defaults to `POST`; write actions (`POST`/`PUT`/`PATCH`/`DELETE` or `access: "write"`) and `auth: "required"` enforce an authenticated **Visitor**; `auth: "owner"` or `access: "owner"` restricts invocation to the **Artifact** owner.
-- **`guide_path`**: defaults to `/SKILL.md` and is returned inline by `GET /v1/apps/{id}/manifest` and `artifact-cli inspect`.
+- **`guide_path`**: defaults to `/SKILL.md`; the platform reads this file directly from the deployed **Artifact** archive (no HTTP route needed) and returns it inline via `GET /v1/apps/{id}/manifest` and `artifact-cli inspect`.
 - **`schedules[]`**: standard 5-field UTC cron expressions (`min hour dom month dow`). The scheduler wakes sleeping dynamic **Artifact**s and stamps `X-Catsco-Schedule-Name`.
 
 ## Proactive Agent Triggers (`PLATFORM_API_URL`)
@@ -137,24 +137,41 @@ Always supply an `idempotency_key` so retries deduplicate cleanly. Handle platfo
 - `403` with `code: "grant_paused"`: **Visitor** paused their **Session Grant**; stop retrying and inform them they can resume it anytime.
 - `429` with `Retry-After`: burst circuit-breaker or hourly/daily budget hit; back off instead of looping.
 
+### Session Grant Management & Local Dev Self-Testing
+
+**Visitor**s (and test harnesses) manage **Session Grant**s on the control-plane API with `Authorization: Bearer <token>` (accepting either Artifact ID or slug for `{id}`):
+
+- `POST /v1/apps/{id}/grants` — create or update the authenticated **Visitor**'s **Session Grant** with `grant_token` (required) and optional destination/quota fields (`target_session_id`, `harness_label`, `allow_create_session`, `burst_limit`, `hourly_limit`, `daily_limit`, `status`).
+  ```json
+  { "grant_token": "dev-grant-token", "target_session_id": "sess_main", "harness_label": "local-agent", "allow_create_session": true }
+  ```
+- `GET /v1/apps/{id}/grants` (or `GET /v1/grants`) — list the authenticated **Visitor**'s **Session Grant**s.
+- `PATCH /v1/apps/{id}/grants/{grant_id}` — toggle `status` (`"active"` or `"paused"`), update destination fields (`target_session_id`, `harness_label`, `allow_create_session`), or adjust quotas (`burst_limit`, `hourly_limit`, `daily_limit`).
+- `DELETE /v1/apps/{id}/grants/{grant_id}` — revoke and delete the **Session Grant**.
+- `GET /v1/dev/inbox` (and `DELETE /v1/dev/inbox`) — available in `--chathub-mode=dev` to inspect or clear simulated ChatHub sessions and injected messages during self-testing.
+
 ## `artifact-cli` Workflows & Starter Templates
 
-Set `ARTIFACT_SERVER_URL` (default `http://localhost:8080`) and `ARTIFACT_TOKEN` (or pass `--server`, `--token`, `--json` on any command).
+Set `ARTIFACT_SERVER_URL` (default `http://localhost:8080`) and `ARTIFACT_TOKEN` (or pass `--server`, `--token`, `--json` on any command). Commands accepting `<artifact-id-or-slug>` resolve either the Artifact ID (`art_...`) or its slug.
 
 ```bash
 # Dev / Ops lifecycle
 artifact-cli create my-notes --title "My Notes" --visibility private
-artifact-cli deploy <artifact-id> ./templates/node
-artifact-cli logs <artifact-id> [--release <release-id>]
-artifact-cli rollback <artifact-id> [--release <release-id>]
-artifact-cli fork <public-artifact-id> [--slug my-fork]
+artifact-cli deploy <artifact-id-or-slug> ./templates/node
+artifact-cli logs <artifact-id-or-slug> [--release <release-id>]
+artifact-cli rollback <artifact-id-or-slug> [--release <release-id>]
+artifact-cli fork <public-artifact-id-or-slug> [--slug my-fork]
 
 # Runtime collaboration (any Harness)
 artifact-cli list [--mine] [--visibility public]
-artifact-cli inspect <artifact-id>
-artifact-cli call <artifact-id> add_note --data '{"text":"Ship v1"}'
-artifact-cli call <artifact-id> list_notes --query limit=10
+artifact-cli inspect <artifact-id-or-slug>
+artifact-cli call <artifact-id-or-slug> add_note --data '{"text":"Ship v1"}'
+artifact-cli call <artifact-id-or-slug> add_note --data @payload.json
+echo '{"text":"Ship v1"}' | artifact-cli call <artifact-id-or-slug> add_note --data @-
+artifact-cli call <artifact-id-or-slug> list_notes --query limit=10
 ```
+
+> **Windows PowerShell tip**: Prefer `--data @payload.json` or piping JSON via `--data @-` so PowerShell quote-stripping does not mangle inline JSON payloads.
 
 Starter templates in this repository:
 - `templates/static` — zero-container static Artifact (`artifact.json` without `start`, `index.html`, `SKILL.md`).

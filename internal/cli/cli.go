@@ -245,11 +245,14 @@ func writeJSONOut(w io.Writer, v any) error {
 }
 
 type jsonErrorEnvelope struct {
-	Error      string `json:"error"`
-	Code       string `json:"code,omitempty"`
-	StatusCode int    `json:"status_code,omitempty"`
-	ReleaseID  string `json:"release_id,omitempty"`
-	BuildLog   string `json:"build_log,omitempty"`
+	Error             string          `json:"error"`
+	Code              string          `json:"code,omitempty"`
+	StatusCode        int             `json:"status_code,omitempty"`
+	ReleaseID         string          `json:"release_id,omitempty"`
+	BuildLog          string          `json:"build_log,omitempty"`
+	GrantURL          string          `json:"grant_url,omitempty"`
+	RetryAfterSeconds int             `json:"retry_after_seconds,omitempty"`
+	Details           json.RawMessage `json:"details,omitempty"`
 }
 
 func writeCommandError(w io.Writer, asJSON bool, err error) {
@@ -257,11 +260,14 @@ func writeCommandError(w io.Writer, asJSON bool, err error) {
 	if errors.As(err, &apiErr) {
 		if asJSON {
 			_ = writeJSONOut(w, jsonErrorEnvelope{
-				Error:      apiErr.Message,
-				Code:       apiErr.Code,
-				StatusCode: apiErr.StatusCode,
-				ReleaseID:  apiErr.ReleaseID,
-				BuildLog:   apiErr.BuildLog,
+				Error:             apiErr.Message,
+				Code:              apiErr.Code,
+				StatusCode:        apiErr.StatusCode,
+				ReleaseID:         apiErr.ReleaseID,
+				BuildLog:          apiErr.BuildLog,
+				GrantURL:          apiErr.GrantURL,
+				RetryAfterSeconds: apiErr.RetryAfterSeconds,
+				Details:           apiErr.Details,
 			})
 			return
 		}
@@ -269,6 +275,12 @@ func writeCommandError(w io.Writer, asJSON bool, err error) {
 			fmt.Fprintf(w, "error (%d %s): %s\n", apiErr.StatusCode, apiErr.Code, apiErr.Message)
 		} else {
 			fmt.Fprintf(w, "error (%d): %s\n", apiErr.StatusCode, apiErr.Message)
+		}
+		if apiErr.GrantURL != "" {
+			fmt.Fprintf(w, "Grant URL: %s\n", apiErr.GrantURL)
+		}
+		if apiErr.RetryAfterSeconds > 0 {
+			fmt.Fprintf(w, "Retry after: %ds\n", apiErr.RetryAfterSeconds)
 		}
 		if apiErr.ReleaseID != "" {
 			fmt.Fprintf(w, "release_id: %s\n", apiErr.ReleaseID)

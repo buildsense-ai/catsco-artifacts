@@ -41,23 +41,16 @@ func (s *Server) gitURL(r *http.Request, art contract.Artifact) string {
 		}
 		return fmt.Sprintf("%s://%s/git/%s.git", scheme, r.Host, art.ID)
 	}
+	if s.publicPort != "" {
+		return fmt.Sprintf("%s://artifact.%s:%s/git/%s.git", s.cfg.Scheme, s.cfg.Domain, s.publicPort, art.ID)
+	}
 	return fmt.Sprintf("%s://artifact.%s/git/%s.git", s.cfg.Scheme, s.cfg.Domain, art.ID)
 }
 
 func (s *Server) resolveGitArtifact(r *http.Request) (contract.Artifact, error) {
 	ref := strings.TrimSpace(r.PathValue("repo"))
 	ref = strings.TrimSuffix(ref, ".git")
-	if ref == "" {
-		return contract.Artifact{}, store.ErrNotFound
-	}
-	art, err := s.cfg.Store.GetArtifactByID(r.Context(), ref)
-	if err == nil {
-		return art, nil
-	}
-	if !errors.Is(err, store.ErrNotFound) {
-		return contract.Artifact{}, err
-	}
-	return s.cfg.Store.GetArtifactBySlug(r.Context(), ref)
+	return s.resolveArtifact(r.Context(), ref)
 }
 
 // extractGitVerifyRequest extracts credentials from HTTP Basic Auth
@@ -200,7 +193,7 @@ func (s *Server) requireOwnerArtifact(w http.ResponseWriter, r *http.Request, fo
 		return contract.Artifact{}, auth.Identity{}, false
 	}
 
-	art, err := s.cfg.Store.GetArtifactByID(r.Context(), r.PathValue("id"))
+	art, err := s.resolveArtifact(r.Context(), r.PathValue("id"))
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "not_found", "artifact not found")
@@ -334,7 +327,7 @@ func (s *Server) handleForkArtifact(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	src, err := s.cfg.Store.GetArtifactByID(r.Context(), r.PathValue("id"))
+	src, err := s.resolveArtifact(r.Context(), r.PathValue("id"))
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "not_found", "artifact not found")

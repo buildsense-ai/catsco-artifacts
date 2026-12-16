@@ -304,7 +304,7 @@ func copyActionResponseHeaders(dst, src http.Header) {
 }
 
 func (s *Server) loadAuthorizedLiveManifest(w http.ResponseWriter, r *http.Request) (contract.Artifact, contract.Release, contract.Manifest, auth.Identity, bool) {
-	art, err := s.cfg.Store.GetArtifactByID(r.Context(), r.PathValue("id"))
+	art, err := s.resolveArtifact(r.Context(), r.PathValue("id"))
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "not_found", "artifact not found")

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
@@ -66,6 +67,54 @@ type Service struct {
 
 	locksMu sync.Mutex
 	locks   map[string]*sync.Mutex
+}
+
+// ResolveGrantBaseURL returns the GrantBaseURL to use for grant_required responses.
+// An explicit grantURL always takes precedence. In local dev mode (chathubMode=="dev"),
+// when no explicit URL is set, it defaults to the local server's Management UI root
+// derived from publicBaseURL or listenAddr instead of the production URL.
+// In non-dev modes, an empty string is returned so NewService uses the production default.
+func ResolveGrantBaseURL(explicitGrantURL, chathubMode, publicBaseURL, listenAddr, scheme string) string {
+	if explicit := strings.TrimSpace(explicitGrantURL); explicit != "" {
+		return explicit
+	}
+	if !strings.EqualFold(strings.TrimSpace(chathubMode), "dev") {
+		return ""
+	}
+	if base := strings.TrimSpace(publicBaseURL); base != "" {
+		if u, err := url.Parse(base); err == nil && u.Scheme != "" && u.Host != "" {
+			if u.Path == "" {
+				u.Path = "/"
+			}
+			return u.String()
+		}
+		return strings.TrimRight(base, "/") + "/"
+	}
+	s := strings.ToLower(strings.TrimSpace(scheme))
+	if s == "" {
+		s = "http"
+	}
+	addr := strings.TrimSpace(listenAddr)
+	if addr == "" {
+		return ""
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return ""
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" {
+		host = "localhost"
+	}
+	if (s == "http" && port == "80") || (s == "https" && port == "443") {
+		port = ""
+	}
+	hostPort := host
+	if port != "" {
+		hostPort = net.JoinHostPort(host, port)
+	} else if strings.Contains(host, ":") {
+		hostPort = "[" + host + "]"
+	}
+	return fmt.Sprintf("%s://%s/", s, hostPort)
 }
 
 // NewService constructs a Session Grant & Platform Callback Service.

@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,11 +17,14 @@ import (
 
 // APIError captures a non-2xx HTTP response returned by the Artifact server.
 type APIError struct {
-	StatusCode int
-	Code       string
-	Message    string
-	ReleaseID  string
-	BuildLog   string
+	StatusCode        int
+	Code              string
+	Message           string
+	ReleaseID         string
+	BuildLog          string
+	GrantURL          string
+	RetryAfterSeconds int
+	Details           json.RawMessage
 }
 
 func (e *APIError) Error() string {
@@ -92,7 +96,7 @@ func (c *apiClient) doJSON(ctx context.Context, method, reqPath string, query ur
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return decodeAPIError(resp.StatusCode, respBytes)
+		return decodeAPIError(resp.StatusCode, respBytes, resp.Header.Get("Retry-After"))
 	}
 
 	if out != nil && len(bytes.TrimSpace(respBytes)) > 0 {
@@ -103,28 +107,64 @@ func (c *apiClient) doJSON(ctx context.Context, method, reqPath string, query ur
 	return nil
 }
 
-func decodeAPIError(statusCode int, body []byte) *APIError {
-	var errPayload contract.ErrorResponse
-	if err := json.Unmarshal(body, &errPayload); err == nil && (errPayload.Error != "" || errPayload.Code != "" || errPayload.BuildLog != "") {
-		msg := errPayload.Error
+func decodeAPIError(statusCode int, body []byte, retryAfterHeader string) *APIError {
+	headerRetryAfter := 0
+	if secs, err := strconv.Atoi(strings.TrimSpace(retryAfterHeader)); err == nil && secs > 0 {
+		headerRetryAfter = secs
+	}
+
+	trimmed := bytes.TrimSpace(body)
+	if len(trimmed) > 0 && json.Valid(trimmed) {
+		var errPayload struct {
+			contract.ErrorResponse
+			Message string `json:"message,omitempty"`
+		}
+		_ = json.Unmarshal(trimmed, &errPayload)
+
+		retryAfter := errPayload.RetryAfterSeconds
+		if retryAfter <= 0 {
+			retryAfter = headerRetryAfter
+		}
+
+		hasKnownFields := errPayload.Error != "" ||
+			errPayload.Message != "" ||
+			errPayload.Code != "" ||
+			errPayload.BuildLog != "" ||
+			errPayload.ReleaseID != "" ||
+			errPayload.GrantURL != "" ||
+			retryAfter > 0
+
+		msg := strings.TrimSpace(errPayload.Error)
 		if msg == "" {
-			msg = http.StatusText(statusCode)
+			msg = strings.TrimSpace(errPayload.Message)
+		}
+		if msg == "" {
+			if hasKnownFields {
+				msg = http.StatusText(statusCode)
+			} else {
+				msg = compactJSON(trimmed)
+			}
 		}
 		return &APIError{
-			StatusCode: statusCode,
-			Code:       errPayload.Code,
-			Message:    msg,
-			ReleaseID:  errPayload.ReleaseID,
-			BuildLog:   errPayload.BuildLog,
+			StatusCode:        statusCode,
+			Code:              errPayload.Code,
+			Message:           msg,
+			ReleaseID:         errPayload.ReleaseID,
+			BuildLog:          errPayload.BuildLog,
+			GrantURL:          errPayload.GrantURL,
+			RetryAfterSeconds: retryAfter,
+			Details:           append(json.RawMessage(nil), trimmed...),
 		}
 	}
+
 	msg := strings.TrimSpace(string(body))
 	if msg == "" {
 		msg = http.StatusText(statusCode)
 	}
 	return &APIError{
-		StatusCode: statusCode,
-		Message:    msg,
+		StatusCode:        statusCode,
+		Message:           msg,
+		RetryAfterSeconds: headerRetryAfter,
 	}
 }
 
@@ -177,7 +217,7 @@ func (c *apiClient) DeployArchive(ctx context.Context, artifactID string, archiv
 		return contract.DeployResponse{}, fmt.Errorf("read response POST %s: %w", reqPath, err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return contract.DeployResponse{}, decodeAPIError(resp.StatusCode, respBytes)
+		return contract.DeployResponse{}, decodeAPIError(resp.StatusCode, respBytes, resp.Header.Get("Retry-After"))
 	}
 
 	var out contract.DeployResponse
@@ -285,7 +325,7 @@ func (c *apiClient) CallAction(ctx context.Context, artifactID, actionName strin
 		return actionCallResponse{}, fmt.Errorf("read response POST %s: %w", reqPath, err)
 	}
 	if resp.StatusCode >= 400 {
-		return actionCallResponse{}, decodeAPIError(resp.StatusCode, respBytes)
+		return actionCallResponse{}, decodeAPIError(resp.StatusCode, respBytes, resp.Header.Get("Retry-After"))
 	}
 	return actionCallResponse{
 		Status:      resp.StatusCode,

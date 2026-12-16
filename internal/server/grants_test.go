@@ -708,3 +708,124 @@ func TestDeployRejectsInvalidScheduleCronExpression(t *testing.T) {
 		t.Fatalf("unexpected validation error for bad schedule: %+v", errResp)
 	}
 }
+
+func TestDevModeGrantURLDefaultsToLocalServer(t *testing.T) {
+	t.Run("ResolveGrantBaseURL matrix", func(t *testing.T) {
+		cases := []struct {
+			name          string
+			explicit      string
+			chathubMode   string
+			publicBaseURL string
+			listenAddr    string
+			scheme        string
+			want          string
+		}{
+			{
+				name:          "dev mode uses publicBaseURL",
+				chathubMode:   "dev",
+				publicBaseURL: "http://127.0.0.1:18080",
+				listenAddr:    ":8080",
+				scheme:        "http",
+				want:          "http://127.0.0.1:18080/",
+			},
+			{
+				name:        "dev mode derives from listenAddr",
+				chathubMode: "dev",
+				listenAddr:  ":18080",
+				scheme:      "http",
+				want:        "http://localhost:18080/",
+			},
+			{
+				name:        "dev mode explicit grant URL wins",
+				explicit:    "https://custom.example/grant",
+				chathubMode: "dev",
+				listenAddr:  ":18080",
+				scheme:      "http",
+				want:        "https://custom.example/grant",
+			},
+			{
+				name:          "non-dev mode keeps empty for production default",
+				chathubMode:   "http",
+				publicBaseURL: "http://127.0.0.1:18080",
+				listenAddr:    ":18080",
+				scheme:        "http",
+				want:          "",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got := grants.ResolveGrantBaseURL(tc.explicit, tc.chathubMode, tc.publicBaseURL, tc.listenAddr, tc.scheme)
+				if got != tc.want {
+					t.Fatalf("ResolveGrantBaseURL: got %q, want %q", got, tc.want)
+				}
+			})
+		}
+	})
+
+	t.Run("HTTP seam returns local Management UI grant_url in dev mode", func(t *testing.T) {
+		dataDir := t.TempDir()
+		st, err := store.OpenSQLite(filepath.Join(dataDir, "artifacts.db"))
+		if err != nil {
+			t.Fatalf("OpenSQLite: %v", err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+
+		verifier := auth.NewDevVerifier()
+		verifier.AddUser("alice-token", "user-alice", "Alice")
+		inbox := chathub.NewDevInboxClient()
+
+		grantSvc := grants.NewService(grants.Config{
+			Store:          st,
+			ChatHub:        inbox,
+			GrantBaseURL:   grants.ResolveGrantBaseURL("", "dev", "http://127.0.0.1:18080", ":18080", "http"),
+			PlatformSecret: "dev-test-secret",
+		})
+		handler := server.New(server.Config{
+			Store:         st,
+			Auth:          verifier,
+			Grants:        grantSvc,
+			DevInbox:      inbox,
+			Domain:        "localhost",
+			Scheme:        "http",
+			PublicBaseURL: "http://127.0.0.1:18080",
+		})
+		ts := httptest.NewServer(handler)
+		t.Cleanup(ts.Close)
+
+		createBody, _ := json.Marshal(contract.CreateArtifactRequest{
+			Slug:       "reading-vault",
+			Title:      "Reading Vault",
+			Visibility: contract.VisibilityPrivate,
+		})
+		req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/apps", bytes.NewReader(createBody))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer alice-token")
+		createResp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatalf("create artifact: %v", err)
+		}
+		app := decodeJSON[contract.Artifact](t, createResp)
+
+		injectURL := grantSvc.PlatformURLForArtifact(ts.URL, app.ID) + "/sessions/inject"
+		injectBody, _ := json.Marshal(contract.PlatformInjectMessageRequest{
+			UserID:  "user-alice",
+			Message: "summarize reading list",
+		})
+		resp, err := ts.Client().Post(injectURL, "application/json", bytes.NewReader(injectBody))
+		if err != nil {
+			t.Fatalf("POST inject: %v", err)
+		}
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 grant_required, got %d", resp.StatusCode)
+		}
+		errResp := decodeJSON[contract.ErrorResponse](t, resp)
+		if errResp.Code != "grant_required" {
+			t.Fatalf("expected grant_required, got %+v", errResp)
+		}
+		if !strings.HasPrefix(errResp.GrantURL, "http://127.0.0.1:18080/?") ||
+			!strings.Contains(errResp.GrantURL, "artifact_id="+app.ID) ||
+			strings.Contains(errResp.GrantURL, "catsco.ai") {
+			t.Fatalf("expected dev-mode grant_url rooted at local server, got %q", errResp.GrantURL)
+		}
+	})
+}

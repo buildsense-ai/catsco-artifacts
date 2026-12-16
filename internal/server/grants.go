@@ -40,7 +40,7 @@ func (s *Server) registerGrantAndPlatformRoutes() {
 }
 
 func (s *Server) handleCreateOrUpdateGrant(w http.ResponseWriter, r *http.Request) {
-	art, err := s.cfg.Store.GetArtifactByID(r.Context(), r.PathValue("id"))
+	art, err := s.resolveArtifact(r.Context(), r.PathValue("id"))
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "not_found", "artifact not found")
@@ -155,7 +155,7 @@ func (s *Server) handleListArtifactGrants(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	art, err := s.cfg.Store.GetArtifactByID(r.Context(), r.PathValue("id"))
+	art, err := s.resolveArtifact(r.Context(), r.PathValue("id"))
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "not_found", "artifact not found")
@@ -222,9 +222,20 @@ func (s *Server) requireVisitorGrant(w http.ResponseWriter, r *http.Request, for
 		writeError(w, http.StatusInternalServerError, "store_error", "failed to load session grant")
 		return store.SessionGrantRecord{}, false
 	}
-	if artifactID := strings.TrimSpace(r.PathValue("id")); artifactID != "" && rec.Grant.ArtifactID != artifactID {
-		writeError(w, http.StatusNotFound, "not_found", "session grant not found for this artifact")
-		return store.SessionGrantRecord{}, false
+	if idOrSlug := strings.TrimSpace(r.PathValue("id")); idOrSlug != "" {
+		art, err := s.resolveArtifact(r.Context(), idOrSlug)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				writeError(w, http.StatusNotFound, "not_found", "artifact not found")
+				return store.SessionGrantRecord{}, false
+			}
+			writeError(w, http.StatusInternalServerError, "store_error", "failed to load artifact")
+			return store.SessionGrantRecord{}, false
+		}
+		if rec.Grant.ArtifactID != art.ID {
+			writeError(w, http.StatusNotFound, "not_found", "session grant not found for this artifact")
+			return store.SessionGrantRecord{}, false
+		}
 	}
 	if rec.Grant.UserID != ident.UserID {
 		writeError(w, http.StatusForbidden, "forbidden", forbiddenMsg)

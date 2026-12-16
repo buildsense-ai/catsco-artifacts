@@ -244,6 +244,8 @@ type LogsResponse struct {
 	ArtifactID    string        `json:"artifact_id"`
 	ReleaseID     string        `json:"release_id,omitempty"`
 	Version       int           `json:"version,omitempty"`
+	LiveReleaseID string        `json:"live_release_id,omitempty"`
+	LiveVersion   int           `json:"live_version,omitempty"`
 	CommitSHA     string        `json:"commit_sha,omitempty"`
 	Mode          HostingMode   `json:"mode,omitempty"`
 	Status        ReleaseStatus `json:"status,omitempty"`

@@ -155,7 +155,7 @@ func runDeploy(ctx context.Context, args []string, opts *globalOptions, ioCfg IO
 		return err
 	}
 	if len(pos) < 1 {
-		return &usageError{msg: "usage: artifact-cli deploy [flags] <artifact-id> [dir-or-archive]"}
+		return &usageError{msg: "usage: artifact-cli deploy [flags] <artifact-id-or-slug> [dir-or-archive]"}
 	}
 	artifactID := strings.TrimSpace(pos[0])
 	if len(pos) >= 2 && strings.TrimSpace(sourceDir) == "" {
@@ -200,7 +200,7 @@ func runLogs(ctx context.Context, args []string, opts *globalOptions, ioCfg IO) 
 		return err
 	}
 	if len(pos) != 1 {
-		return &usageError{msg: "usage: artifact-cli logs [flags] <artifact-id>"}
+		return &usageError{msg: "usage: artifact-cli logs [flags] <artifact-id-or-slug>"}
 	}
 	artifactID := strings.TrimSpace(pos[0])
 	releaseID = strings.TrimSpace(releaseID)
@@ -238,8 +238,15 @@ func runLogs(ctx context.Context, args []string, opts *globalOptions, ioCfg IO) 
 	if opts.jsonOut {
 		return writeJSONOut(ioCfg.Out, resp)
 	}
+	status := resp.Status
+	if status == "" {
+		status = resp.ReleaseStatus
+	}
 	fmt.Fprintf(ioCfg.Out, "Artifact:  %s\n", resp.ArtifactID)
-	if resp.ReleaseID != "" {
+	if resp.ReleaseID != "" && resp.LiveReleaseID != "" && resp.LiveReleaseID != resp.ReleaseID {
+		fmt.Fprintf(ioCfg.Out, "Latest Release: %s\n", formatReleaseSummary(resp.ReleaseID, resp.Version, string(status)))
+		fmt.Fprintf(ioCfg.Out, "Live Release: %s\n", formatReleaseSummary(resp.LiveReleaseID, resp.LiveVersion, string(contract.ReleaseStatusLive)))
+	} else if resp.ReleaseID != "" {
 		if resp.Version > 0 {
 			fmt.Fprintf(ioCfg.Out, "Release:   %s (v%d)\n", resp.ReleaseID, resp.Version)
 		} else {
@@ -248,10 +255,6 @@ func runLogs(ctx context.Context, args []string, opts *globalOptions, ioCfg IO) 
 	}
 	if resp.Mode != "" {
 		fmt.Fprintf(ioCfg.Out, "Mode:      %s\n", resp.Mode)
-	}
-	status := resp.Status
-	if status == "" {
-		status = resp.ReleaseStatus
 	}
 	if status != "" {
 		fmt.Fprintf(ioCfg.Out, "Status:    %s\n", status)
@@ -274,6 +277,19 @@ func runLogs(ctx context.Context, args []string, opts *globalOptions, ioCfg IO) 
 		fmt.Fprintln(ioCfg.Out, strings.TrimRight(resp.RuntimeLog, "\n"))
 	}
 	return nil
+}
+
+func formatReleaseSummary(id string, version int, status string) string {
+	switch {
+	case version > 0 && status != "":
+		return fmt.Sprintf("%s (v%d, %s)", id, version, status)
+	case version > 0:
+		return fmt.Sprintf("%s (v%d)", id, version)
+	case status != "":
+		return fmt.Sprintf("%s (%s)", id, status)
+	default:
+		return id
+	}
 }
 
 func printReleasePromotionText(w io.Writer, verb string, art contract.Artifact, rel contract.Release) {
@@ -300,7 +316,7 @@ func runRollback(ctx context.Context, args []string, opts *globalOptions, ioCfg 
 		return err
 	}
 	if len(pos) != 1 {
-		return &usageError{msg: "usage: artifact-cli rollback [flags] <artifact-id>"}
+		return &usageError{msg: "usage: artifact-cli rollback [flags] <artifact-id-or-slug>"}
 	}
 	artifactID := strings.TrimSpace(pos[0])
 
@@ -336,7 +352,7 @@ func runFork(ctx context.Context, args []string, opts *globalOptions, ioCfg IO) 
 		return err
 	}
 	if len(pos) != 1 {
-		return &usageError{msg: "usage: artifact-cli fork [flags] <artifact-id>"}
+		return &usageError{msg: "usage: artifact-cli fork [flags] <artifact-id-or-slug>"}
 	}
 	artifactID := strings.TrimSpace(pos[0])
 
@@ -374,7 +390,7 @@ func runInspect(ctx context.Context, args []string, opts *globalOptions, ioCfg I
 		return err
 	}
 	if len(pos) != 1 {
-		return &usageError{msg: "usage: artifact-cli inspect [flags] <artifact-id>"}
+		return &usageError{msg: "usage: artifact-cli inspect [flags] <artifact-id-or-slug>"}
 	}
 	artifactID := strings.TrimSpace(pos[0])
 
@@ -409,13 +425,7 @@ func printInspectText(w io.Writer, m contract.ArtifactManifestResponse) {
 		fmt.Fprintln(w, "  (none declared)")
 	} else {
 		for _, a := range m.Actions {
-			accessLabel := "read"
-			if a.RequiresOwner() {
-				accessLabel = "owner"
-			} else if a.IsWrite() {
-				accessLabel = "write"
-			}
-			fmt.Fprintf(w, "  - %s  [%s %s] (%s)\n", a.Name, a.NormalizedMethod(), a.Path, accessLabel)
+			fmt.Fprintf(w, "  - %s  [%s %s] (%s)\n", a.Name, a.NormalizedMethod(), a.Path, formatActionPolicy(a))
 			if strings.TrimSpace(a.Description) != "" {
 				fmt.Fprintf(w, "      %s\n", strings.TrimSpace(a.Description))
 			}
@@ -436,6 +446,29 @@ func printInspectText(w io.Writer, m contract.ArtifactManifestResponse) {
 		fmt.Fprintf(w, "\nGuide (%s):\n", guideHeader)
 		fmt.Fprintln(w, strings.TrimRight(m.Guide, "\n"))
 	}
+}
+
+func formatActionPolicy(a contract.ActionSpec) string {
+	kind := "read"
+	if strings.EqualFold(strings.TrimSpace(string(a.Access)), string(contract.ActionAccessOwner)) {
+		switch a.NormalizedMethod() {
+		case "GET", "HEAD", "OPTIONS":
+			kind = "read"
+		default:
+			kind = "write"
+		}
+	} else if a.IsWrite() {
+		kind = "write"
+	}
+
+	authPolicy := strings.ToLower(strings.TrimSpace(string(a.Auth)))
+	if authPolicy == "" && a.RequiresOwner() {
+		authPolicy = string(contract.ActionAuthOwner)
+	}
+	if authPolicy != "" {
+		return fmt.Sprintf("%s, auth: %s", kind, authPolicy)
+	}
+	return kind
 }
 
 func compactJSON(raw []byte) string {
@@ -485,7 +518,7 @@ func runCall(ctx context.Context, args []string, opts *globalOptions, ioCfg IO) 
 		return err
 	}
 	if len(pos) != 2 {
-		return &usageError{msg: "usage: artifact-cli call [flags] <artifact-id> <action-name>"}
+		return &usageError{msg: "usage: artifact-cli call [flags] <artifact-id-or-slug> <action-name>"}
 	}
 	artifactID := strings.TrimSpace(pos[0])
 	actionName := strings.TrimSpace(pos[1])

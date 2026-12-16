@@ -37,6 +37,7 @@ type Config struct {
 	DevInbox      *chathub.DevInboxClient
 	Domain        string // e.g. "localhost" or "catsco.ai" -> <slug>.artifact.<domain>
 	Scheme        string // "http" or "https"
+	PublicPort    string // optional public port (e.g. "18080"); derived from PublicBaseURL when omitted
 	PublicBaseURL string // optional base URL for control-plane / Git Smart HTTP URLs
 }
 
@@ -45,6 +46,7 @@ type Server struct {
 	cfg             Config
 	grants          *grants.Service
 	subdomainSuffix string
+	publicPort      string
 	api             *http.ServeMux
 }
 
@@ -58,15 +60,26 @@ func New(cfg Config) *Server {
 		cfg.Scheme = "https"
 	}
 
+	publicPort := derivePublicPort(cfg.Scheme, cfg.PublicPort, cfg.PublicBaseURL)
+
 	grantSvc := cfg.Grants
 	if grantSvc == nil && cfg.Store != nil {
-		var hub chathub.Client
+		var (
+			hub          chathub.Client
+			grantBaseURL string
+		)
 		if cfg.DevInbox != nil {
 			hub = cfg.DevInbox
+			listenAddr := ""
+			if publicPort != "" {
+				listenAddr = ":" + publicPort
+			}
+			grantBaseURL = grants.ResolveGrantBaseURL("", "dev", cfg.PublicBaseURL, listenAddr, cfg.Scheme)
 		}
 		grantSvc = grants.NewService(grants.Config{
-			Store:   cfg.Store,
-			ChatHub: hub,
+			Store:        cfg.Store,
+			ChatHub:      hub,
+			GrantBaseURL: grantBaseURL,
 		})
 	}
 
@@ -74,6 +87,7 @@ func New(cfg Config) *Server {
 		cfg:             cfg,
 		grants:          grantSvc,
 		subdomainSuffix: ".artifact." + cfg.Domain,
+		publicPort:      publicPort,
 		api:             http.NewServeMux(),
 	}
 	if cfg.Pipeline != nil && cfg.Driver != nil {
@@ -129,7 +143,33 @@ func (s *Server) extractArtifactSlug(rawHost string) (string, bool) {
 	return slug, true
 }
 
+func derivePublicPort(scheme, explicitPort, publicBaseURL string) string {
+	rawPort := strings.TrimPrefix(strings.TrimSpace(explicitPort), ":")
+	if rawPort == "" && strings.TrimSpace(publicBaseURL) != "" {
+		if u, err := url.Parse(strings.TrimSpace(publicBaseURL)); err == nil {
+			rawPort = u.Port()
+		}
+	}
+	if rawPort == "" {
+		return ""
+	}
+	switch strings.ToLower(strings.TrimSpace(scheme)) {
+	case "http":
+		if rawPort == "80" {
+			return ""
+		}
+	case "https":
+		if rawPort == "443" {
+			return ""
+		}
+	}
+	return rawPort
+}
+
 func (s *Server) artifactURL(slug string) string {
+	if s.publicPort != "" {
+		return fmt.Sprintf("%s://%s.artifact.%s:%s", s.cfg.Scheme, slug, s.cfg.Domain, s.publicPort)
+	}
 	return fmt.Sprintf("%s://%s.artifact.%s", s.cfg.Scheme, slug, s.cfg.Domain)
 }
 
@@ -312,8 +352,23 @@ func (s *Server) handleListArtifacts(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, contract.ListArtifactsResponse{Artifacts: visible})
 }
 
+func (s *Server) resolveArtifact(ctx context.Context, idOrSlug string) (contract.Artifact, error) {
+	ref := strings.TrimSpace(idOrSlug)
+	if ref == "" {
+		return contract.Artifact{}, store.ErrNotFound
+	}
+	art, err := s.cfg.Store.GetArtifactByID(ctx, ref)
+	if err == nil {
+		return art, nil
+	}
+	if !errors.Is(err, store.ErrNotFound) {
+		return contract.Artifact{}, err
+	}
+	return s.cfg.Store.GetArtifactBySlug(ctx, ref)
+}
+
 func (s *Server) handleGetArtifact(w http.ResponseWriter, r *http.Request) {
-	art, err := s.cfg.Store.GetArtifactByID(r.Context(), r.PathValue("id"))
+	art, err := s.resolveArtifact(r.Context(), r.PathValue("id"))
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "not_found", "artifact not found")
@@ -401,7 +456,7 @@ func (s *Server) handleDeleteArtifact(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAccessCheck(w http.ResponseWriter, r *http.Request) {
-	art, err := s.cfg.Store.GetArtifactByID(r.Context(), r.PathValue("id"))
+	art, err := s.resolveArtifact(r.Context(), r.PathValue("id"))
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			writeError(w, http.StatusNotFound, "not_found", "artifact not found")
@@ -542,7 +597,8 @@ func (s *Server) handleGetLogs(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := contract.LogsResponse{
-		ArtifactID: art.ID,
+		ArtifactID:    art.ID,
+		LiveReleaseID: art.LiveReleaseID,
 	}
 	if haveRel {
 		resp.ReleaseID = rel.ID
@@ -553,6 +609,13 @@ func (s *Server) handleGetLogs(w http.ResponseWriter, r *http.Request) {
 		resp.ReleaseStatus = rel.Status
 		resp.BuildLog = rel.BuildLog
 		resp.ErrorMessage = rel.ErrorMessage
+		if art.LiveReleaseID != "" {
+			if art.LiveReleaseID == rel.ID {
+				resp.LiveVersion = rel.Version
+			} else if liveRel, err := s.cfg.Store.GetRelease(r.Context(), art.ID, art.LiveReleaseID); err == nil {
+				resp.LiveVersion = liveRel.Version
+			}
+		}
 
 		// When inspecting latest logs and the latest Release failed while an
 		// earlier Release is still live, also surface the live container's

@@ -964,3 +964,104 @@ func TestSidebarListAndAccessCheck(t *testing.T) {
 		}
 	})
 }
+
+func TestArtifactURLPreservesNonStandardPort(t *testing.T) {
+	cases := []struct {
+		name          string
+		domain        string
+		scheme        string
+		publicBaseURL string
+		publicPort    string
+		wantURL       string
+	}{
+		{
+			name:          "non-standard http port from PublicBaseURL",
+			domain:        "localhost",
+			scheme:        "http",
+			publicBaseURL: "http://127.0.0.1:18080",
+			wantURL:       "http://reading-vault.artifact.localhost:18080",
+		},
+		{
+			name:       "non-standard http port from PublicPort",
+			domain:     "localhost",
+			scheme:     "http",
+			publicPort: "18080",
+			wantURL:    "http://reading-vault.artifact.localhost:18080",
+		},
+		{
+			name:          "standard http port 80 omitted",
+			domain:        "localhost",
+			scheme:        "http",
+			publicBaseURL: "http://127.0.0.1:80",
+			wantURL:       "http://reading-vault.artifact.localhost",
+		},
+		{
+			name:          "standard https port 443 omitted",
+			domain:        "catsco.ai",
+			scheme:        "https",
+			publicBaseURL: "https://catsco.ai:443",
+			wantURL:       "https://reading-vault.artifact.catsco.ai",
+		},
+		{
+			name:          "non-standard https port 8443 preserved",
+			domain:        "catsco.ai",
+			scheme:        "https",
+			publicBaseURL: "https://catsco.ai:8443",
+			wantURL:       "https://reading-vault.artifact.catsco.ai:8443",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dataDir := t.TempDir()
+			st, err := store.OpenSQLite(filepath.Join(dataDir, "artifacts.db"))
+			if err != nil {
+				t.Fatalf("OpenSQLite: %v", err)
+			}
+			t.Cleanup(func() { _ = st.Close() })
+
+			verifier := auth.NewDevVerifier()
+			verifier.AddUser("alice-token", "user-alice", "Alice")
+
+			handler := server.New(server.Config{
+				Store:         st,
+				Auth:          verifier,
+				Domain:        tc.domain,
+				Scheme:        tc.scheme,
+				PublicBaseURL: tc.publicBaseURL,
+				PublicPort:    tc.publicPort,
+			})
+			ts := httptest.NewServer(handler)
+			t.Cleanup(ts.Close)
+
+			body, _ := json.Marshal(contract.CreateArtifactRequest{
+				Slug:       "reading-vault",
+				Title:      "Reading Vault",
+				Visibility: contract.VisibilityPublic,
+			})
+			req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/apps", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer alice-token")
+			resp, err := ts.Client().Do(req)
+			if err != nil {
+				t.Fatalf("POST /v1/apps: %v", err)
+			}
+			if resp.StatusCode != http.StatusCreated {
+				t.Fatalf("expected 201, got %d", resp.StatusCode)
+			}
+			created := decodeJSON[contract.Artifact](t, resp)
+			if created.URL != tc.wantURL {
+				t.Fatalf("create URL: got %q, want %q", created.URL, tc.wantURL)
+			}
+
+			accResp, err := ts.Client().Get(ts.URL + "/v1/apps/" + created.ID + "/access")
+			if err != nil {
+				t.Fatalf("GET /access: %v", err)
+			}
+			acc := decodeJSON[contract.AccessCheckResponse](t, accResp)
+			if acc.URL != tc.wantURL {
+				t.Fatalf("access URL: got %q, want %q", acc.URL, tc.wantURL)
+			}
+		})
+	}
+}

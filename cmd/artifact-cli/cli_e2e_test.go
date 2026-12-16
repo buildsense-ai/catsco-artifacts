@@ -916,3 +916,390 @@ func TestCLIHelpAndUsageErrors(t *testing.T) {
 		t.Fatalf("expected clean JSON error on stderr for --json unknown flag, got %q: %v", badFlagJSON.Stderr, err)
 	}
 }
+
+func TestCLISlugLookupAcrossInspectCallAndLogs(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet && r.URL.Path == "/api/items" {
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"items": []string{"book-1"},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(upstream.Close)
+
+	var driver *stubRuntimeDriver
+	driver = newStubRuntimeDriver(func(spec runtime.StartSpec) (runtime.Instance, error) {
+		driver.SetRuntimeLogs(spec.ReleaseID, "reading-vault listening on :8080")
+		return runtime.Instance{
+			ReleaseID: spec.ReleaseID,
+			Endpoint:  upstream.URL,
+			BuildLog:  "built reading-vault",
+		}, nil
+	})
+
+	env := newCLITestEnv(t, driver)
+	aliceEnv := map[string]string{
+		"ARTIFACT_SERVER_URL": env.srv.URL,
+		"ARTIFACT_TOKEN":      "alice-token",
+	}
+
+	res := env.runCLI(aliceEnv, "create", "reading-vault", "--title", "Reading Vault", "--visibility", "public", "--json")
+	if res.ExitCode != 0 {
+		t.Fatalf("create failed: %s", res.Stderr)
+	}
+	var art contract.Artifact
+	if err := json.Unmarshal([]byte(res.Stdout), &art); err != nil {
+		t.Fatalf("decode create: %v", err)
+	}
+
+	appDir := t.TempDir()
+	writeFiles(t, appDir, map[string]string{
+		"artifact.json": `{
+			"title": "Reading Vault",
+			"start": "node server.js",
+			"actions": [
+				{"name": "list_items", "method": "GET", "path": "/api/items", "access": "read"}
+			]
+		}`,
+		"SKILL.md":  "# Reading Vault\n",
+		"server.js": "// app",
+	})
+
+	// Deploy using slug instead of ID.
+	depRes := env.runCLI(aliceEnv, "deploy", "reading-vault", appDir, "--json")
+	if depRes.ExitCode != 0 {
+		t.Fatalf("deploy by slug failed (exit=%d): stderr=%s", depRes.ExitCode, depRes.Stderr)
+	}
+
+	// Inspect by slug.
+	inspRes := env.runCLI(aliceEnv, "inspect", "reading-vault", "--json")
+	if inspRes.ExitCode != 0 {
+		t.Fatalf("inspect by slug failed (exit=%d): stderr=%s", inspRes.ExitCode, inspRes.Stderr)
+	}
+	var manifest contract.ArtifactManifestResponse
+	if err := json.Unmarshal([]byte(inspRes.Stdout), &manifest); err != nil {
+		t.Fatalf("decode inspect: %v", err)
+	}
+	if manifest.AppID != art.ID || manifest.Slug != "reading-vault" {
+		t.Fatalf("unexpected inspect manifest by slug: %+v", manifest)
+	}
+
+	// Call Action by slug.
+	callRes := env.runCLI(aliceEnv, "call", "reading-vault", "list_items", "--json")
+	if callRes.ExitCode != 0 {
+		t.Fatalf("call by slug failed (exit=%d): stderr=%s", callRes.ExitCode, callRes.Stderr)
+	}
+	if !strings.Contains(callRes.Stdout, "book-1") {
+		t.Fatalf("expected book-1 from call by slug, got:\n%s", callRes.Stdout)
+	}
+
+	// Logs by slug.
+	logsRes := env.runCLI(aliceEnv, "logs", "reading-vault", "--json")
+	if logsRes.ExitCode != 0 {
+		t.Fatalf("logs by slug failed (exit=%d): stderr=%s", logsRes.ExitCode, logsRes.Stderr)
+	}
+	var logsOut contract.LogsResponse
+	if err := json.Unmarshal([]byte(logsRes.Stdout), &logsOut); err != nil {
+		t.Fatalf("decode logs: %v", err)
+	}
+	if logsOut.ArtifactID != art.ID || !strings.Contains(logsOut.RuntimeLog, "reading-vault listening") {
+		t.Fatalf("unexpected logs by slug: %+v", logsOut)
+	}
+
+	// Unknown slug still returns 404 not_found.
+	unknownRes := env.runCLI(aliceEnv, "inspect", "does-not-exist-slug", "--json")
+	if unknownRes.ExitCode == 0 {
+		t.Fatalf("expected non-zero exit for unknown slug, got 0")
+	}
+	var errPayload struct {
+		StatusCode int    `json:"status_code"`
+		Code       string `json:"code"`
+	}
+	if err := json.Unmarshal([]byte(unknownRes.Stderr), &errPayload); err != nil {
+		t.Fatalf("decode unknown slug error JSON: %v\nstderr=%s", err, unknownRes.Stderr)
+	}
+	if errPayload.StatusCode != http.StatusNotFound || errPayload.Code != "not_found" {
+		t.Fatalf("expected 404 not_found for unknown slug, got %+v", errPayload)
+	}
+}
+
+func TestCLILogsDisambiguatesLatestAndLiveRelease(t *testing.T) {
+	v1Backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	}))
+	t.Cleanup(v1Backend.Close)
+
+	var driver *stubRuntimeDriver
+	driver = newStubRuntimeDriver(func(spec runtime.StartSpec) (runtime.Instance, error) {
+		if strings.Contains(spec.Manifest.Start, "broken") {
+			return runtime.Instance{
+				ReleaseID: spec.ReleaseID,
+				BuildLog:  "SyntaxError: unexpected token",
+			}, errors.New("container exited with code 1")
+		}
+		driver.SetRuntimeLogs(spec.ReleaseID, "v1 healthy runtime log")
+		return runtime.Instance{
+			ReleaseID: spec.ReleaseID,
+			Endpoint:  v1Backend.URL,
+			BuildLog:  "v1 built ok",
+		}, nil
+	})
+
+	env := newCLITestEnv(t, driver)
+	aliceEnv := map[string]string{
+		"ARTIFACT_SERVER_URL": env.srv.URL,
+		"ARTIFACT_TOKEN":      "alice-token",
+	}
+
+	createRes := env.runCLI(aliceEnv, "create", "release-diff", "--title", "Release Diff", "--visibility", "public", "--json")
+	if createRes.ExitCode != 0 {
+		t.Fatalf("create failed: %s", createRes.Stderr)
+	}
+	var art contract.Artifact
+	if err := json.Unmarshal([]byte(createRes.Stdout), &art); err != nil {
+		t.Fatalf("decode create: %v", err)
+	}
+
+	// Deploy healthy v1.
+	v1Dir := t.TempDir()
+	writeFiles(t, v1Dir, map[string]string{
+		"artifact.json": `{"title":"Release Diff","start":"node server.js"}`,
+		"server.js":     "// v1",
+	})
+	v1Res := env.runCLI(aliceEnv, "deploy", art.ID, v1Dir, "--json")
+	if v1Res.ExitCode != 0 {
+		t.Fatalf("deploy v1 failed: %s", v1Res.Stderr)
+	}
+	var v1Deploy contract.DeployResponse
+	if err := json.Unmarshal([]byte(v1Res.Stdout), &v1Deploy); err != nil {
+		t.Fatalf("decode v1 deploy: %v", err)
+	}
+
+	// Deploy failing v2.
+	v2Dir := t.TempDir()
+	writeFiles(t, v2Dir, map[string]string{
+		"artifact.json": `{"title":"Release Diff","start":"node broken.js"}`,
+		"broken.js":     "// crash",
+	})
+	v2Res := env.runCLI(aliceEnv, "deploy", art.ID, v2Dir, "--json")
+	if v2Res.ExitCode == 0 {
+		t.Fatalf("expected v2 deploy to fail")
+	}
+	var v2Err struct {
+		ReleaseID string `json:"release_id"`
+	}
+	if err := json.Unmarshal([]byte(v2Res.Stderr), &v2Err); err != nil {
+		t.Fatalf("decode v2 error: %v\nstderr=%s", err, v2Res.Stderr)
+	}
+
+	// Verify logs --json surfaces both latest failed release and live release.
+	logsJSON := env.runCLI(aliceEnv, "logs", art.ID, "--json")
+	if logsJSON.ExitCode != 0 {
+		t.Fatalf("logs --json failed (exit=%d): stderr=%s", logsJSON.ExitCode, logsJSON.Stderr)
+	}
+	var logsResp contract.LogsResponse
+	if err := json.Unmarshal([]byte(logsJSON.Stdout), &logsResp); err != nil {
+		t.Fatalf("decode logs --json: %v\nstdout=%s", err, logsJSON.Stdout)
+	}
+	if logsResp.ReleaseID != v2Err.ReleaseID || logsResp.Version != 2 || logsResp.Status != contract.ReleaseStatusFailed {
+		t.Fatalf("unexpected latest release in logs JSON: %+v", logsResp)
+	}
+	if logsResp.LiveReleaseID != v1Deploy.Release.ID || logsResp.LiveVersion != 1 {
+		t.Fatalf("expected live_release_id=%s live_version=1, got live_release_id=%q live_version=%d",
+			v1Deploy.Release.ID, logsResp.LiveReleaseID, logsResp.LiveVersion)
+	}
+
+	// Verify logs text clearly disambiguates Latest Release vs Live Release.
+	logsText := env.runCLI(aliceEnv, "logs", art.ID)
+	if logsText.ExitCode != 0 {
+		t.Fatalf("logs text failed (exit=%d): stderr=%s", logsText.ExitCode, logsText.Stderr)
+	}
+	wantLatest := fmt.Sprintf("Latest Release: %s (v2, failed)", v2Err.ReleaseID)
+	wantLive := fmt.Sprintf("Live Release: %s (v1, live)", v1Deploy.Release.ID)
+	if !strings.Contains(logsText.Stdout, wantLatest) || !strings.Contains(logsText.Stdout, wantLive) {
+		t.Fatalf("expected text logs to contain %q and %q, got:\n%s", wantLatest, wantLive, logsText.Stdout)
+	}
+}
+
+func TestCLIInspectSurfacesActionAuthPolicy(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	t.Cleanup(upstream.Close)
+
+	driver := newStubRuntimeDriver(func(spec runtime.StartSpec) (runtime.Instance, error) {
+		return runtime.Instance{
+			ReleaseID: spec.ReleaseID,
+			Endpoint:  upstream.URL,
+			BuildLog:  "ok",
+		}, nil
+	})
+
+	env := newCLITestEnv(t, driver)
+	aliceEnv := map[string]string{
+		"ARTIFACT_SERVER_URL": env.srv.URL,
+		"ARTIFACT_TOKEN":      "alice-token",
+	}
+
+	createRes := env.runCLI(aliceEnv, "create", "auth-policy-demo", "--title", "Auth Policy Demo", "--visibility", "public", "--json")
+	if createRes.ExitCode != 0 {
+		t.Fatalf("create failed: %s", createRes.Stderr)
+	}
+
+	appDir := t.TempDir()
+	writeFiles(t, appDir, map[string]string{
+		"artifact.json": `{
+			"title": "Auth Policy Demo",
+			"start": "node server.js",
+			"actions": [
+				{"name": "public_feed", "method": "GET", "path": "/api/public", "access": "read"},
+				{"name": "list_items", "method": "GET", "path": "/api/items", "access": "read", "auth": "required"},
+				{"name": "admin_reset", "method": "POST", "path": "/api/admin/reset", "access": "write", "auth": "owner"}
+			]
+		}`,
+		"server.js": "// app",
+	})
+	depRes := env.runCLI(aliceEnv, "deploy", "auth-policy-demo", appDir)
+	if depRes.ExitCode != 0 {
+		t.Fatalf("deploy failed: %s", depRes.Stderr)
+	}
+
+	inspText := env.runCLI(aliceEnv, "inspect", "auth-policy-demo")
+	if inspText.ExitCode != 0 {
+		t.Fatalf("inspect text failed (exit=%d): stderr=%s", inspText.ExitCode, inspText.Stderr)
+	}
+	for _, want := range []string{
+		"[GET /api/public] (read)",
+		"[GET /api/items] (read, auth: required)",
+		"[POST /api/admin/reset] (write, auth: owner)",
+	} {
+		if !strings.Contains(inspText.Stdout, want) {
+			t.Fatalf("expected inspect text output to contain %q, got:\n%s", want, inspText.Stdout)
+		}
+	}
+}
+
+func TestCLICallPreservesStructuredErrorFields(t *testing.T) {
+	const wantGrantURL = "http://127.0.0.1:18080/?artifact_id=art_demo&user_id=user_alice"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/trigger":
+			w.WriteHeader(http.StatusForbidden)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code":      "grant_required",
+				"error":     "visitor has not granted session access",
+				"grant_url": wantGrantURL,
+				"hint":      "authorize in management ui",
+			})
+		case "/api/burst":
+			w.Header().Set("Retry-After", "30")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"retry_after_seconds": 30,
+				"limit":               "burst",
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(upstream.Close)
+
+	driver := newStubRuntimeDriver(func(spec runtime.StartSpec) (runtime.Instance, error) {
+		return runtime.Instance{
+			ReleaseID: spec.ReleaseID,
+			Endpoint:  upstream.URL,
+			BuildLog:  "ok",
+		}, nil
+	})
+
+	env := newCLITestEnv(t, driver)
+	aliceEnv := map[string]string{
+		"ARTIFACT_SERVER_URL": env.srv.URL,
+		"ARTIFACT_TOKEN":      "alice-token",
+	}
+
+	if res := env.runCLI(aliceEnv, "create", "error-fields-demo", "--title", "Error Fields Demo", "--visibility", "public"); res.ExitCode != 0 {
+		t.Fatalf("create failed: %s", res.Stderr)
+	}
+
+	appDir := t.TempDir()
+	writeFiles(t, appDir, map[string]string{
+		"artifact.json": `{
+			"title": "Error Fields Demo",
+			"start": "node server.js",
+			"actions": [
+				{"name": "trigger_digest", "method": "POST", "path": "/api/trigger", "access": "write"},
+				{"name": "burst_action", "method": "POST", "path": "/api/burst", "access": "write"}
+			]
+		}`,
+		"server.js": "// app",
+	})
+	if res := env.runCLI(aliceEnv, "deploy", "error-fields-demo", appDir); res.ExitCode != 0 {
+		t.Fatalf("deploy failed: %s", res.Stderr)
+	}
+
+	// 1. 403 grant_required in --json mode preserves grant_url and full upstream details.
+	grantJSON := env.runCLI(aliceEnv, "call", "error-fields-demo", "trigger_digest", "--json")
+	if grantJSON.ExitCode == 0 {
+		t.Fatalf("expected non-zero exit for 403 grant_required")
+	}
+	var grantErr struct {
+		StatusCode int            `json:"status_code"`
+		Code       string         `json:"code"`
+		Error      string         `json:"error"`
+		GrantURL   string         `json:"grant_url"`
+		Details    map[string]any `json:"details"`
+	}
+	if err := json.Unmarshal([]byte(grantJSON.Stderr), &grantErr); err != nil {
+		t.Fatalf("decode grant error JSON: %v\nstderr=%s", err, grantJSON.Stderr)
+	}
+	if grantErr.StatusCode != http.StatusForbidden || grantErr.Code != "grant_required" || grantErr.GrantURL != wantGrantURL {
+		t.Fatalf("unexpected grant error JSON: %+v\nraw=%s", grantErr, grantJSON.Stderr)
+	}
+	if grantErr.Details["hint"] != "authorize in management ui" || grantErr.Details["grant_url"] != wantGrantURL {
+		t.Fatalf("expected upstream details preserved in JSON error, got %+v", grantErr.Details)
+	}
+
+	// 2. 403 grant_required in text mode prints Grant URL line.
+	grantText := env.runCLI(aliceEnv, "call", "error-fields-demo", "trigger_digest")
+	if grantText.ExitCode == 0 {
+		t.Fatalf("expected non-zero exit for 403 grant_required text mode")
+	}
+	wantGrantLine := "Grant URL: " + wantGrantURL
+	if !strings.Contains(grantText.Stderr, wantGrantLine) {
+		t.Fatalf("expected text stderr to contain %q, got:\n%s", wantGrantLine, grantText.Stderr)
+	}
+
+	// 3. 429 retry_after_seconds in --json mode preserves retry_after_seconds and upstream details.
+	rateJSON := env.runCLI(aliceEnv, "call", "error-fields-demo", "burst_action", "--json")
+	if rateJSON.ExitCode == 0 {
+		t.Fatalf("expected non-zero exit for 429")
+	}
+	var rateErr struct {
+		StatusCode        int            `json:"status_code"`
+		RetryAfterSeconds int            `json:"retry_after_seconds"`
+		Details           map[string]any `json:"details"`
+	}
+	if err := json.Unmarshal([]byte(rateJSON.Stderr), &rateErr); err != nil {
+		t.Fatalf("decode rate limit error JSON: %v\nstderr=%s", err, rateJSON.Stderr)
+	}
+	if rateErr.StatusCode != http.StatusTooManyRequests || rateErr.RetryAfterSeconds != 30 {
+		t.Fatalf("unexpected rate limit error JSON: %+v\nraw=%s", rateErr, rateJSON.Stderr)
+	}
+	if rateErr.Details["limit"] != "burst" {
+		t.Fatalf("expected upstream details with limit=burst, got %+v", rateErr.Details)
+	}
+
+	// 4. 429 retry_after_seconds in text mode prints Retry after line.
+	rateText := env.runCLI(aliceEnv, "call", "error-fields-demo", "burst_action")
+	if rateText.ExitCode == 0 {
+		t.Fatalf("expected non-zero exit for 429 text mode")
+	}
+	if !strings.Contains(rateText.Stderr, "Retry after: 30s") {
+		t.Fatalf("expected text stderr to contain %q, got:\n%s", "Retry after: 30s", rateText.Stderr)
+	}
+}

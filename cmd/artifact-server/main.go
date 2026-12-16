@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -106,10 +107,11 @@ func main() {
 	if resolvedPlatformSecret == "" {
 		resolvedPlatformSecret = strings.TrimSpace(*grantKey)
 	}
+	resolvedGrantURL := grants.ResolveGrantBaseURL(*grantURL, *chathubMode, *publicBaseURL, *addr, *scheme)
 	grantSvc := grants.NewService(grants.Config{
 		Store:          st,
 		ChatHub:        hubClient,
-		GrantBaseURL:   strings.TrimSpace(*grantURL),
+		GrantBaseURL:   resolvedGrantURL,
 		PlatformSecret: resolvedPlatformSecret,
 	})
 
@@ -155,6 +157,13 @@ func main() {
 		},
 	})
 
+	var derivedPublicPort string
+	if strings.TrimSpace(*publicBaseURL) == "" {
+		if _, port, err := net.SplitHostPort(strings.TrimSpace(*addr)); err == nil {
+			derivedPublicPort = port
+		}
+	}
+
 	handler := server.New(server.Config{
 		Store:         st,
 		Auth:          verifier,
@@ -165,6 +174,7 @@ func main() {
 		DevInbox:      devInbox,
 		Domain:        *domain,
 		Scheme:        *scheme,
+		PublicPort:    derivedPublicPort,
 		PublicBaseURL: *publicBaseURL,
 	})
 
