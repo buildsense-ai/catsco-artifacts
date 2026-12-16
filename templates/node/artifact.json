@@ -1,0 +1,76 @@
+{
+  "name": "starter-node",
+  "title": "Node Notes Starter",
+  "description": "Zero-dependency Node.js dynamic Artifact with per-Visitor /data isolation, declared Actions, and PLATFORM_API_URL injection.",
+  "runtime": "node",
+  "start": "node server.js",
+  "port": 8080,
+  "healthcheck": "/healthz",
+  "guide_path": "/SKILL.md",
+  "actions": [
+    {
+      "name": "list_notes",
+      "description": "List notes saved by the authenticated Visitor.",
+      "method": "GET",
+      "path": "/api/notes",
+      "access": "read",
+      "auth": "required",
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "user_id": { "type": "string" },
+          "notes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": { "type": "string" },
+                "text": { "type": "string" },
+                "created_at": { "type": "string" }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "add_note",
+      "description": "Append a note to the authenticated Visitor's isolated /data store.",
+      "method": "POST",
+      "path": "/api/notes",
+      "access": "write",
+      "auth": "required",
+      "input_schema": {
+        "type": "object",
+        "required": ["text"],
+        "properties": {
+          "text": { "type": "string", "minLength": 1 }
+        }
+      },
+      "output_schema": {
+        "type": "object",
+        "properties": {
+          "note": { "type": "object" },
+          "count": { "type": "integer" }
+        }
+      }
+    },
+    {
+      "name": "trigger_agent",
+      "description": "Inject a visible message into the authenticated Visitor's granted Agent session via PLATFORM_API_URL.",
+      "method": "POST",
+      "path": "/api/trigger",
+      "access": "write",
+      "auth": "required",
+      "input_schema": {
+        "type": "object",
+        "required": ["message"],
+        "properties": {
+          "message": { "type": "string", "minLength": 1 },
+          "session_id": { "type": "string" },
+          "idempotency_key": { "type": "string" }
+        }
+      }
+    }
+  ]
+}

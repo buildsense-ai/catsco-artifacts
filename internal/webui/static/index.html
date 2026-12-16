@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>catsco-artifacts — 控制台</title>
+  <link rel="stylesheet" href="/ui/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <span class="brand-name">catsco-artifacts</span>
+        <span class="brand-divider">/</span>
+        <span class="brand-subtitle" data-i18n="control_plane">控制台</span>
+        <span id="dev-badge" class="badge badge-neutral hidden" data-i18n="local_dev">本地开发模式</span>
+      </div>
+
+      <div class="topbar-controls">
+        <div id="dev-account-control" class="control-group hidden">
+          <label for="account-select" class="sr-only" data-i18n="visitor_account">Visitor 账号</label>
+          <select id="account-select" class="input input-compact" data-i18n-title="switch_account_title" title="切换本地模拟 Visitor 账号"></select>
+        </div>
+
+        <div id="manual-token-control" class="control-group">
+          <label for="token-input" class="sr-only">Bearer token</label>
+          <input id="token-input" type="password" class="input input-compact" data-i18n-placeholder="token_placeholder" placeholder="Bearer token（可选）" autocomplete="off">
+          <button id="token-apply-btn" type="button" class="btn btn-secondary btn-compact" data-i18n="apply">应用</button>
+        </div>
+
+        <div class="segmented" role="group" aria-label="Language">
+          <button id="lang-zh-btn" type="button" class="seg-btn active" data-lang="zh">中文</button>
+          <button id="lang-en-btn" type="button" class="seg-btn" data-lang="en">EN</button>
+        </div>
+
+        <button id="refresh-all-btn" type="button" class="btn btn-secondary btn-compact" data-i18n="refresh">刷新</button>
+      </div>
+    </header>
+
+    <nav class="subnav" aria-label="Workspace sections">
+      <div class="tabs" role="tablist">
+        <button class="tab active" data-tab="artifacts" role="tab" aria-selected="true" data-i18n="tab_artifacts">Artifacts</button>
+        <button class="tab" data-tab="grants" role="tab" aria-selected="false" data-i18n="tab_grants">Session Grants</button>
+        <button id="tab-inbox-btn" class="tab hidden" data-tab="inbox" role="tab" aria-selected="false"><span data-i18n="tab_inbox">本地收件箱</span> <span id="inbox-count" class="count-pill">0</span></button>
+      </div>
+      <div id="visitor-summary" class="visitor-summary"></div>
+    </nav>
+
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+    <main class="main-content">
+      <!-- Artifacts View -->
+      <section id="view-artifacts" class="view active">
+        <div class="split-layout">
+          <aside class="sidebar-panel">
+            <div class="panel-header">
+              <h2 data-i18n="tab_artifacts">Artifacts</h2>
+              <div class="segmented" role="group" aria-label="Filter Artifacts">
+                <button id="filter-all-btn" type="button" class="seg-btn active" data-i18n="filter_visible">全部可见</button>
+                <button id="filter-mine-btn" type="button" class="seg-btn" data-i18n="filter_mine">我的</button>
+              </div>
+            </div>
+
+            <form id="create-artifact-form" class="card create-card">
+              <div class="card-title" data-i18n="new_artifact">新建 Artifact</div>
+              <div class="field">
+                <label for="create-slug" data-i18n="slug_label">Slug（子域名标识）</label>
+                <input id="create-slug" name="slug" class="input mono" placeholder="my-notes" required pattern="[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?">
+              </div>
+              <div class="field">
+                <label for="create-title" data-i18n="title_label">标题</label>
+                <input id="create-title" name="title" class="input" data-i18n-placeholder="title_placeholder" placeholder="我的笔记">
+              </div>
+              <div class="field">
+                <label for="create-desc" data-i18n="desc_label">简介</label>
+                <input id="create-desc" name="description" class="input" data-i18n-placeholder="desc_placeholder" placeholder="可选简短说明">
+              </div>
+              <div class="field">
+                <label for="create-template" data-i18n="template_label">起始模板</label>
+                <select id="create-template" name="template" class="input">
+                  <option value="" data-i18n="tpl_blank">空白（不使用模板）</option>
+                  <option value="static" data-i18n="tpl_static">静态 HTML（免容器）</option>
+                  <option value="node" data-i18n="tpl_node">Node.js（动态容器）</option>
+                  <option value="python" data-i18n="tpl_python">Python 3（动态容器）</option>
+                </select>
+              </div>
+              <div class="field-row">
+                <div class="field grow">
+                  <label for="create-visibility" data-i18n="visibility_label">可见性</label>
+                  <select id="create-visibility" name="visibility" class="input">
+                    <option value="private" data-i18n="vis_private">private（仅自己）</option>
+                    <option value="friends" data-i18n="vis_friends">friends（好友可见）</option>
+                    <option value="public" data-i18n="vis_public">public（社区公开）</option>
+                  </select>
+                </div>
+                <button type="submit" class="btn btn-primary align-end" data-i18n="create_btn">创建</button>
+              </div>
+            </form>
+
+            <div id="artifact-list" class="artifact-list"></div>
+          </aside>
+
+          <section id="artifact-detail" class="detail-panel">
+            <div class="empty-state">
+              <p class="empty-title" data-i18n="select_artifact_title">选择一个 Artifact</p>
+              <p class="empty-desc" data-i18n="select_artifact_desc">从左侧列表选择或新建一个 Artifact，即可管理可见性、Always-On 防休眠、Release 回滚、日志与 Session Grant。</p>
+            </div>
+          </section>
+        </div>
+      </section>
+
+      <!-- Session Grants View -->
+      <section id="view-grants" class="view hidden">
+        <div class="panel-header">
+          <div>
+            <h2 data-i18n="tab_grants">Session Grants</h2>
+            <p class="muted" data-i18n="grants_desc">当前 Visitor 授予指定 Artifact 的可撤销回调权限。点击暂停会立刻阻断注入，同时保留原有 Session Grant 配置。</p>
+          </div>
+          <button id="refresh-grants-btn" type="button" class="btn btn-secondary btn-compact" data-i18n="reload">重新加载</button>
+        </div>
+        <div id="all-grants-container" class="stack"></div>
+      </section>
+
+      <!-- Local Dev Inbox View -->
+      <section id="view-inbox" class="view hidden">
+        <div class="panel-header">
+          <div>
+            <h2 data-i18n="inbox_title">本地模拟 Agent 收件箱</h2>
+            <p class="muted" data-i18n="inbox_desc">通过 <span class="mono">PLATFORM_API_URL</span> 投递到本地模拟 ChatHub 的会话与注入消息。</p>
+          </div>
+          <div class="control-group">
+            <label class="checkbox-inline">
+              <input id="inbox-filter-me" type="checkbox">
+              <span data-i18n="inbox_current_only">仅看当前账号</span>
+            </label>
+            <button id="refresh-inbox-btn" type="button" class="btn btn-secondary btn-compact" data-i18n="refresh">刷新</button>
+            <button id="clear-inbox-btn" type="button" class="btn btn-danger-outline btn-compact" data-i18n="clear_inbox">清空收件箱</button>
+          </div>
+        </div>
+
+        <div class="inbox-grid">
+          <div class="card">
+            <div class="card-header">
+              <h3 data-i18n="created_sessions">新建会话</h3>
+              <span id="inbox-sessions-count" class="badge badge-neutral">0</span>
+            </div>
+            <div id="inbox-sessions-list" class="stack-sm"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-header">
+              <h3 data-i18n="injected_messages">注入消息</h3>
+              <span id="inbox-messages-count" class="badge badge-neutral">0</span>
+            </div>
+            <div id="inbox-messages-list" class="stack-sm"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/ui/app.js" defer></script>
+</body>
+</html>
