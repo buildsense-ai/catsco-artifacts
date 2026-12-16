@@ -24,6 +24,9 @@ func requireDockerDaemon(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	if err := runtime.CheckDockerDaemon(ctx, ""); err != nil {
+		if req := strings.TrimSpace(os.Getenv("CATSCO_REQUIRE_DOCKER_TESTS")); req == "1" || strings.EqualFold(req, "true") {
+			t.Fatalf("CATSCO_REQUIRE_DOCKER_TESTS is set, but Docker daemon is unavailable: %v", err)
+		}
 		t.Skipf("skipping real Docker integration test: %v", err)
 	}
 }

@@ -1,0 +1,46 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Enforce external-seam test packages in internal/runtime
+        run: |
+          bad=$(grep -l '^package runtime$' internal/runtime/*_test.go || true)
+          if [ -n "$bad" ]; then
+            echo "ERROR: tests in internal/runtime must use package runtime_test (external seam):"
+            echo "$bad"
+            exit 1
+          fi
+
+      - name: Syntax-check embedded JS and starter templates
+        run: |
+          node --check internal/webui/static/app.js
+          node --check templates/node/server.js
+          python3 -m py_compile templates/python/server.py
+
+      - name: Vet and build Go packages
+        run: |
+          go vet ./...
+          go build ./...
+
+      - name: Run full test suite (including real Docker integration tests)
+        env:
+          CATSCO_REQUIRE_DOCKER_TESTS: "1"
+        run: go test -count=1 -timeout 10m ./...
