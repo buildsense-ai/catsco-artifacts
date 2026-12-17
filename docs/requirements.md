@@ -26,3 +26,16 @@
 - Chat UI, sidebar browser layout, Harness connection management, or CatsCompany user/friend account tables (owned by CatsCompany / Auth; accessed only via `AuthVerifier`, `ChatHubClient`, and `/v1/apps` read/access endpoints).
 - Visual low-code drag-and-drop editors or in-Artifact billing/credit settlement.
 - Multi-node cluster scheduling (`packing-cluster` Incus driver deferred to V2 behind `RuntimeDriver`).
+
+---
+
+## Open Follow-ups & Field Findings (V1.2 Candidates)
+
+Tracked from real-world live deployment & `Saturday` XiaoBa testing (2026-12-17) for next design/grill round:
+
+| ID | Area | Owner Boundary | Finding & Proposed Direction |
+|---|---|---|---|
+| **F1** | **Non-blocking CLI Device Flow for Tool-Calling Agents** | `catsco-artifacts` (`artifact-cli` + `SKILL.md`) | Blocking `artifact-cli login` caused a real Agent turn deadlock: the Agent kept looping tool calls waiting for approval and never ended its turn to send `verification_url` to the user. Add two-step non-blocking CLI flags (`login --start` returning `verification_url` + `device_code` immediately, and `login --finish <device_code>`) and enforce an explicit "end turn immediately after sending URL; never poll in a tool loop" rule in `SKILL.md`. |
+| **F2** | **Non-Builder Sidebar Operation Discovery** | `SKILL.md` / CatsCompany 2.0 Harness Plugin | `artifact-builder` focuses on building/deploying; when a user simply opens an existing **Artifact** in the sidebar (`metadata.artifact_sidebar`) and asks the Agent to read/control it, the Agent may not activate `artifact-builder`. Short-term: split or add a lightweight `artifact-operator` skill triggered on `artifact_sidebar` / `*.app.catsco.fun`; long-term (CatsCompany 2.0): expose `inspect`/`call` via native Harness plugin prompt/tools. |
+| **F3** | **Shared-Bot / Friend-Chat Confused Deputy Guard** | Harness (`XiaoBa` / future Harnesses) & CatsCompany 2.0 | `catsco-artifacts` authenticates the PAT's owning human (`owner_id`). If a cloud Bot holding Owner's PAT accepts commands from a friend or group member (`sender_uid != owner_uid`), that friend could create/modify/delete the Owner's **Artifact**s via the Bot. Policy belongs in Harness/CatsCompany: default to each user's own Agent + own PAT; in shared-Bot chats where `sender_uid != owner_uid`, block Owner-PAT shell/management tools. |
+| **F4** | **Control Plane Anonymous State & `.cc`/`.cn` Login UX** | `catsco-artifacts` (`internal/webui`) | Visiting `artifacts.catsco.cc` while logged in only on `app.catsco.cn` (or logged out) shows "匿名游客" with no sign-in button or domain hint because browsers isolate `.cn` vs `.cc` cookies. Add a clear "Sign in via CatsCompany" button matching the current host (`.cc` -> `app.catsco.cc`, `.cn` -> `app.catsco.cn`) and a cross-domain tip. |
