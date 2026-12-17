@@ -41,9 +41,10 @@ type Config struct {
 	Scheme        string           // "http" or "https"
 	PublicPort    string           // optional public port (e.g. "18080"); derived from PublicBaseURL when omitted
 	PublicBaseURL string           // optional base URL for control-plane / Git Smart HTTP URLs
-	HandoffSecret string           // shared HMAC secret for cross-domain handoff_code and catsco_app_session cookies
-	HandoffURL    string           // optional upstream handoff URL for unauthenticated browser visits to private/friends Artifacts
-	Now           func() time.Time // optional clock override for deterministic testing
+	HandoffSecret   string           // shared HMAC secret for cross-domain handoff_code and catsco_app_session cookies
+	HandoffURL      string           // optional upstream handoff URL for unauthenticated browser visits to private/friends Artifacts
+	CLIDownloadsDir string           // optional directory served read-only under GET /dl/{filename}
+	Now             func() time.Time // optional clock override for deterministic testing
 }
 
 // Server serves both the control-plane API and hosted Artifact subdomain traffic.
@@ -65,6 +66,7 @@ func New(cfg Config) *Server {
 	cfg.AppDomain = strings.ToLower(strings.Trim(strings.TrimSpace(cfg.AppDomain), "."))
 	cfg.HandoffSecret = strings.TrimSpace(cfg.HandoffSecret)
 	cfg.HandoffURL = strings.TrimSpace(cfg.HandoffURL)
+	cfg.CLIDownloadsDir = strings.TrimSpace(cfg.CLIDownloadsDir)
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
@@ -133,6 +135,7 @@ func (s *Server) registerRoutes() {
 	s.registerGrantAndPlatformRoutes()
 	s.registerTokenAndDeviceRoutes()
 	s.registerHandoffRoutes()
+	s.registerCLIDownloadRoutes()
 	s.registerWebUIAndDevRoutes()
 }
 

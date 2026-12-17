@@ -125,6 +125,48 @@
     }
   }
 
+  function resolveSignInOrigin(hostname, configuredOrigin) {
+    const host = String(hostname || "").trim().toLowerCase().replace(/\.+$/, "");
+    if (host === "catsco.cc" || host.endsWith(".catsco.cc")) {
+      return "https://app.catsco.cc";
+    }
+    if (host === "catsco.cn" || host.endsWith(".catsco.cn")) {
+      return "https://app.catsco.cn";
+    }
+    const raw = String(configuredOrigin || "").trim();
+    if (raw) {
+      try {
+        const parsed = new URL(raw);
+        if ((parsed.protocol === "http:" || parsed.protocol === "https:") && parsed.host) {
+          return parsed.origin;
+        }
+      } catch {
+        // Ignore invalid configured origin and fall back to default.
+      }
+    }
+    return "https://app.catsco.cc";
+  }
+
+  function shouldShowSignInCTA(opts) {
+    const { authenticated, devMode } = opts || {};
+    return Boolean(!authenticated && !devMode);
+  }
+
+  async function loadUIConfig() {
+    try {
+      const resp = await fetch("/v1/ui/config", { headers: { Accept: "application/json" } });
+      if (!resp.ok) {
+        return { sign_in_origin: "" };
+      }
+      const data = await resp.json();
+      return {
+        sign_in_origin: (data && typeof data.sign_in_origin === "string" && data.sign_in_origin) || "",
+      };
+    } catch {
+      return { sign_in_origin: "" };
+    }
+  }
+
   window.CatscoUI = {
     STORAGE_TOKEN_KEY,
     STORAGE_LANG_KEY,
@@ -136,5 +178,8 @@
     authHeaders,
     applyI18nDOM,
     loadDevContext,
+    resolveSignInOrigin,
+    shouldShowSignInCTA,
+    loadUIConfig,
   };
 })();

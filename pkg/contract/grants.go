@@ -158,3 +158,9 @@ type DevContextResponse struct {
 	Scheme       string       `json:"scheme"`
 	Accounts     []DevAccount `json:"accounts,omitempty"`
 }
+
+// UIConfigResponse is the public, non-sensitive Control Plane UI configuration
+// served by GET /v1/ui/config.
+type UIConfigResponse struct {
+	SignInOrigin string `json:"sign_in_origin,omitempty"`
+}

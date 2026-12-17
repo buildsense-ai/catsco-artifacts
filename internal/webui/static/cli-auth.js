@@ -9,6 +9,7 @@
       cli_auth_subtitle: "CLI 设备授权",
       local_dev: "本地开发模式",
       visitor_account: "Visitor 账号",
+      signin_catscompany: "登录 CatsCompany",
       back_to_console: "返回控制台",
       heading: "授权 CLI / Agent 设备",
       subheading: "核对终端显示的验证码后点击批准，系统将为当前登录账号签发一个可独立撤销的 Personal API Key。",
@@ -39,6 +40,7 @@
       cli_auth_subtitle: "CLI Device Auth",
       local_dev: "Local Dev",
       visitor_account: "Visitor account",
+      signin_catscompany: "Sign in via CatsCompany",
       back_to_console: "Control Plane",
       heading: "Authorize CLI / Agent Device",
       subheading: "Confirm the code shown in your terminal and click Approve to mint an independently revocable Personal API Key for your account.",
@@ -70,6 +72,7 @@
     lang: UI.initialLang(),
     token: UI.loadToken(),
     devContext: null,
+    uiConfig: { sign_in_origin: "" },
     whoami: null,
     approvedResult: null,
   };
@@ -80,6 +83,7 @@
     devBadge: document.getElementById("dev-badge"),
     devAccountControl: document.getElementById("dev-account-control"),
     accountSelect: document.getElementById("account-select"),
+    catscompanySignInLink: document.getElementById("catscompany-signin-link"),
     langZhBtn: document.getElementById("lang-zh-btn"),
     langEnBtn: document.getElementById("lang-en-btn"),
     identityBox: document.getElementById("auth-identity-box"),
@@ -120,7 +124,8 @@
   }
 
   function renderIdentity() {
-    if (state.whoami && state.whoami.authenticated) {
+    const authenticated = Boolean(state.whoami && state.whoami.authenticated);
+    if (authenticated) {
       els.identityBox.className = "auth-identity-box auth-identity-ok";
       els.identityBox.textContent = t("signed_in_as", state.whoami.display_name, state.whoami.user_id);
       els.manualTokenBox.classList.add("hidden");
@@ -130,6 +135,17 @@
       els.identityBox.textContent = t("not_signed_in");
       els.manualTokenBox.classList.remove("hidden");
       els.approveBtn.disabled = false;
+    }
+    if (els.catscompanySignInLink) {
+      const show = UI.shouldShowSignInCTA({
+        authenticated,
+        devMode: Boolean(state.devContext && state.devContext.dev_mode),
+      });
+      els.catscompanySignInLink.href = UI.resolveSignInOrigin(
+        window.location.hostname,
+        state.uiConfig && state.uiConfig.sign_in_origin
+      );
+      els.catscompanySignInLink.classList.toggle("hidden", !show);
     }
   }
 
@@ -246,7 +262,8 @@
     els.manualTokenInput.value = state.token;
     applyI18n();
     bindEvents();
-    await loadDevContext();
+    const [, uiConfig] = await Promise.all([loadDevContext(), UI.loadUIConfig()]);
+    state.uiConfig = uiConfig || { sign_in_origin: "" };
     await loadWhoAmI();
     applyI18n();
   }
