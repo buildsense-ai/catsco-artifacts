@@ -1,8 +1,7 @@
 (() => {
   "use strict";
 
-  const STORAGE_TOKEN_KEY = "catsco_ui_token";
-  const STORAGE_LANG_KEY = "catsco_ui_lang";
+  const UI = window.CatscoUI;
 
   const I18N = {
     zh: {
@@ -67,24 +66,15 @@
     },
   };
 
-  function initialLang() {
-    const saved = localStorage.getItem(STORAGE_LANG_KEY);
-    return saved === "en" || saved === "zh" ? saved : "zh";
-  }
-
   const state = {
-    lang: initialLang(),
-    token: localStorage.getItem(STORAGE_TOKEN_KEY) || "",
+    lang: UI.initialLang(),
+    token: UI.loadToken(),
     devContext: null,
     whoami: null,
     approvedResult: null,
   };
 
-  function t(key, ...args) {
-    const dict = I18N[state.lang] || I18N.zh;
-    const val = dict[key] !== undefined ? dict[key] : I18N.en[key];
-    return typeof val === "function" ? val(...args) : val !== undefined ? val : key;
-  }
+  const t = UI.createTranslator(I18N, () => state.lang);
 
   const els = {
     devBadge: document.getElementById("dev-badge"),
@@ -115,45 +105,13 @@
     els.alert.className = `toast ${kind}`;
   }
 
-  function authHeaders() {
-    const headers = { Accept: "application/json" };
-    if (state.token) {
-      headers.Authorization = `Bearer ${state.token}`;
-    }
-    return headers;
-  }
-
   function setToken(newToken, syncCookie) {
-    state.token = (newToken || "").trim();
-    if (state.token) {
-      localStorage.setItem(STORAGE_TOKEN_KEY, state.token);
-    } else {
-      localStorage.removeItem(STORAGE_TOKEN_KEY);
-    }
+    state.token = UI.persistToken(newToken, state.devContext, syncCookie);
     els.manualTokenInput.value = state.token;
-    if (syncCookie && state.devContext && state.devContext.auth_dev_mode) {
-      if (state.token) {
-        document.cookie = `catsco_session=${encodeURIComponent(state.token)}; Path=/; SameSite=Lax`;
-      } else {
-        document.cookie = "catsco_session=; Path=/; Max-Age=0; SameSite=Lax";
-      }
-    }
   }
 
   function applyI18n() {
-    document.documentElement.lang = state.lang === "zh" ? "zh-CN" : "en";
-    document.title = t("page_title");
-    els.langZhBtn.classList.toggle("active", state.lang === "zh");
-    els.langEnBtn.classList.toggle("active", state.lang === "en");
-    document.querySelectorAll("[data-i18n]").forEach((el) => {
-      el.textContent = t(el.dataset.i18n);
-    });
-    document.querySelectorAll("[data-i18n-placeholder]").forEach((el) => {
-      el.setAttribute("placeholder", t(el.dataset.i18nPlaceholder));
-    });
-    if (els.accountSelect && els.accountSelect.options.length > 0 && els.accountSelect.options[0].value === "") {
-      els.accountSelect.options[0].textContent = t("anon_option");
-    }
+    UI.applyI18nDOM(state.lang, t, els);
     renderIdentity();
     if (state.approvedResult) {
       const r = state.approvedResult;
@@ -176,43 +134,20 @@
   }
 
   async function loadDevContext() {
-    try {
-      const resp = await fetch("/v1/dev/context", { headers: { Accept: "application/json" } });
-      if (!resp.ok) return;
-      const data = await resp.json();
-      if (!data || !data.dev_mode) return;
-      state.devContext = data;
-      els.devBadge.classList.remove("hidden");
-      if (data.auth_dev_mode && Array.isArray(data.accounts) && data.accounts.length > 0) {
-        els.devAccountControl.classList.remove("hidden");
-        els.accountSelect.innerHTML = "";
-
-        const anonOpt = document.createElement("option");
-        anonOpt.value = "";
-        anonOpt.textContent = t("anon_option");
-        els.accountSelect.appendChild(anonOpt);
-
-        for (const acct of data.accounts) {
-          const opt = document.createElement("option");
-          opt.value = acct.token;
-          opt.textContent = `${acct.display_name} (${acct.user_id})`;
-          els.accountSelect.appendChild(opt);
-        }
-        if (!state.token) {
-          setToken(data.accounts[0].token, true);
-        } else {
-          setToken(state.token, true);
-        }
-        els.accountSelect.value = state.token;
-      }
-    } catch {
-      state.devContext = null;
-    }
+    await UI.loadDevContext({
+      els,
+      getToken: () => state.token,
+      setToken,
+      t,
+      onDevContext: (ctx) => {
+        state.devContext = ctx;
+      },
+    });
   }
 
   async function loadWhoAmI() {
     try {
-      const resp = await fetch("/v1/whoami", { headers: authHeaders() });
+      const resp = await fetch("/v1/whoami", { headers: UI.authHeaders(state.token) });
       if (!resp.ok) {
         state.whoami = null;
       } else {
@@ -227,12 +162,12 @@
   function bindEvents() {
     els.langZhBtn.addEventListener("click", () => {
       state.lang = "zh";
-      localStorage.setItem(STORAGE_LANG_KEY, "zh");
+      UI.saveLang("zh");
       applyI18n();
     });
     els.langEnBtn.addEventListener("click", () => {
       state.lang = "en";
-      localStorage.setItem(STORAGE_LANG_KEY, "en");
+      UI.saveLang("en");
       applyI18n();
     });
     els.accountSelect.addEventListener("change", async () => {
@@ -262,7 +197,7 @@
       els.approveBtn.disabled = true;
       els.approveBtn.textContent = t("approving_btn");
       try {
-        const headers = authHeaders();
+        const headers = UI.authHeaders(state.token);
         headers["Content-Type"] = "application/json";
         const resp = await fetch("/v1/auth/device/approve", {
           method: "POST",

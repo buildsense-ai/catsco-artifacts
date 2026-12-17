@@ -31,7 +31,7 @@ const (
 
 type resolvedAuth struct {
 	Identity   auth.Identity
-	AuthMethod string
+	AuthMethod contract.AuthMethod
 	TokenID    string
 	TokenLabel string
 }
@@ -78,18 +78,38 @@ func (s *Server) verifyIdentityWithMeta(ctx context.Context, req auth.VerifyRequ
 	if err != nil {
 		return resolvedAuth{}, err
 	}
-	method := ""
+	var method contract.AuthMethod
 	if ident.Authenticated {
 		if bearer != "" {
-			method = "bearer"
+			method = contract.AuthMethodBearer
 		} else if strings.TrimSpace(req.CookieHeader) != "" {
-			method = "session"
+			method = contract.AuthMethodSession
 		}
 	}
 	return resolvedAuth{
 		Identity:   ident,
 		AuthMethod: method,
 	}, nil
+}
+
+func (s *Server) verifyFriendAccess(ctx context.Context, userID, ownerID string) (bool, error) {
+	if ownerID == "" || userID == "" {
+		return false, nil
+	}
+	if userID == ownerID {
+		return true, nil
+	}
+	if s.cfg.Auth == nil {
+		return false, nil
+	}
+	friendIdent, err := s.cfg.Auth.Verify(ctx, auth.VerifyRequest{
+		UserID:        userID,
+		FriendOfOwner: ownerID,
+	})
+	if err != nil {
+		return false, err
+	}
+	return friendIdent.Authenticated && friendIdent.IsFriend, nil
 }
 
 func (s *Server) verifyPAT(ctx context.Context, rawToken, friendOfOwner string) (resolvedAuth, error) {
@@ -116,23 +136,16 @@ func (s *Server) verifyPAT(ctx context.Context, rawToken, friendOfOwner string) 
 		DisplayName:   rec.Token.DisplayName,
 	}
 	if friendOfOwner != "" {
-		if friendOfOwner == ident.UserID {
-			ident.IsFriend = true
-		} else if s.cfg.Auth != nil {
-			friendIdent, err := s.cfg.Auth.Verify(ctx, auth.VerifyRequest{
-				UserID:        ident.UserID,
-				FriendOfOwner: friendOfOwner,
-			})
-			if err != nil {
-				return resolvedAuth{}, err
-			}
-			ident.IsFriend = friendIdent.IsFriend
+		isFriend, err := s.verifyFriendAccess(ctx, ident.UserID, friendOfOwner)
+		if err != nil {
+			return resolvedAuth{}, err
 		}
+		ident.IsFriend = isFriend
 	}
 
 	return resolvedAuth{
 		Identity:   ident,
-		AuthMethod: "pat",
+		AuthMethod: contract.AuthMethodPAT,
 		TokenID:    rec.Token.ID,
 		TokenLabel: rec.Token.Label,
 	}, nil
@@ -274,15 +287,11 @@ func (s *Server) handleDeleteToken(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) controlPlaneBaseURL(r *http.Request) string {
-	if base := strings.TrimRight(strings.TrimSpace(s.cfg.PublicBaseURL), "/"); base != "" {
+	if base := s.requestHostBaseURL(r); base != "" {
 		return base
 	}
-	if r != nil && strings.TrimSpace(r.Host) != "" {
-		scheme := s.cfg.Scheme
-		if r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
-			scheme = "https"
-		}
-		return fmt.Sprintf("%s://%s", scheme, r.Host)
+	if base := strings.TrimRight(strings.TrimSpace(s.cfg.PublicBaseURL), "/"); base != "" {
+		return base
 	}
 	if s.publicPort != "" {
 		return fmt.Sprintf("%s://localhost:%s", s.cfg.Scheme, s.publicPort)
@@ -370,10 +379,20 @@ func (s *Server) handleDeviceStart(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeviceApprove(w http.ResponseWriter, r *http.Request) {
-	ident, ok := s.requireAuthenticatedVisitor(w, r)
-	if !ok {
+	resolved, err := s.verifyIdentityWithMeta(r.Context(), auth.ExtractVerifyRequest(r, ""))
+	if err != nil {
+		writeError(w, http.StatusBadGateway, "auth_error", "failed to verify identity")
 		return
 	}
+	if !resolved.Identity.Authenticated || resolved.Identity.UserID == "" {
+		writeError(w, http.StatusUnauthorized, "unauthorized", "authentication required")
+		return
+	}
+	if resolved.AuthMethod == contract.AuthMethodPAT {
+		writeError(w, http.StatusForbidden, "pat_cannot_approve_device", "personal API keys cannot approve CLI device authorization; sign in via the Control Plane session")
+		return
+	}
+	ident := resolved.Identity
 
 	var req contract.DeviceApproveRequest
 	if err := decodeOptionalJSON(r.Body, &req); err != nil {

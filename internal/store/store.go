@@ -133,7 +133,6 @@ type Store interface {
 	RevokeAPIToken(ctx context.Context, id string, revokedAt time.Time) error
 
 	CreateDeviceCode(ctx context.Context, rec DeviceCodeRecord) (DeviceCodeRecord, error)
-	GetDeviceCode(ctx context.Context, deviceCode string) (DeviceCodeRecord, error)
 	ApproveDeviceCode(ctx context.Context, userCode string, approval DeviceApproval) (DeviceCodeRecord, error)
 	ConsumeDeviceCode(ctx context.Context, deviceCode string, now time.Time) (DeviceCodeRecord, string, error)
 

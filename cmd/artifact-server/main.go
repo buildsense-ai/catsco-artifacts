@@ -34,8 +34,9 @@ func main() {
 		scheme          = flag.String("scheme", envOrDefault("ARTIFACT_SCHEME", "http"), "public URL scheme (http or https)")
 		dataDir         = flag.String("data-dir", envOrDefault("ARTIFACT_DATA_DIR", "./data"), "data directory for SQLite DB and immutable Releases")
 		dbPath          = flag.String("db-path", envOrDefault("ARTIFACT_DB_PATH", ""), "SQLite database path (default: <data-dir>/catsco-artifacts.db)")
-		authMode        = flag.String("auth-mode", envOrDefault("ARTIFACT_AUTH_MODE", "dev"), "auth adapter mode: dev or http")
-		authURL         = flag.String("auth-url", envOrDefault("ARTIFACT_AUTH_URL", ""), "upstream auth verify URL when auth-mode=http")
+		authMode         = flag.String("auth-mode", envOrDefault("ARTIFACT_AUTH_MODE", "dev"), "auth adapter mode: dev or http")
+		authURL          = flag.String("auth-url", envOrDefault("ARTIFACT_AUTH_URL", ""), "upstream auth verify URL when auth-mode=http")
+		authVerifySecret = flag.String("auth-verify-secret", envOrDefault("ARTIFACT_AUTH_VERIFY_SECRET", ""), "optional shared secret sent as X-Internal-Secret to --auth-url")
 		chathubMode     = flag.String("chathub-mode", envOrDefault("ARTIFACT_CHATHUB_MODE", "dev"), "ChatHub adapter mode: dev or http")
 		chathubURL      = flag.String("chathub-url", envOrDefault("ARTIFACT_CHATHUB_URL", ""), "upstream CatsCompany ChatHub base URL when chathub-mode=http")
 		grantURL        = flag.String("grant-url", envOrDefault("ARTIFACT_GRANT_URL", ""), "CatsCompany Session Grant authorization URL returned in grant_required responses")
@@ -52,6 +53,15 @@ func main() {
 		enableScheduler = flag.Bool("enable-scheduler", envBoolOrDefault("ARTIFACT_ENABLE_SCHEDULER", true), "enable Cron scheduler for artifact.json schedules[]")
 	)
 	flag.Parse()
+
+	if err := validateStartupConfig(startupConfig{
+		AuthMode:      *authMode,
+		AppDomain:     *appDomain,
+		HandoffSecret: *handoffSecret,
+		HandoffURL:    *handoffURL,
+	}); err != nil {
+		log.Fatalf("invalid configuration: %v", err)
+	}
 
 	resolvedDBPath := strings.TrimSpace(*dbPath)
 	if resolvedDBPath == "" {
@@ -72,7 +82,9 @@ func main() {
 		if strings.TrimSpace(*authURL) == "" {
 			log.Fatal("ARTIFACT_AUTH_URL / --auth-url is required when --auth-mode=http")
 		}
-		verifier = auth.NewHTTPVerifier(*authURL, nil)
+		httpVerifier := auth.NewHTTPVerifier(*authURL, nil)
+		httpVerifier.InternalSecret = strings.TrimSpace(*authVerifySecret)
+		verifier = httpVerifier
 	case "dev":
 		dev := auth.NewDevVerifier()
 		dev.AddUser("alice-token", "alice", "Alice")
@@ -219,6 +231,24 @@ func main() {
 	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
 		log.Printf("graceful shutdown error: %v", err)
 	}
+}
+
+type startupConfig struct {
+	AuthMode      string
+	AppDomain     string
+	HandoffSecret string
+	HandoffURL    string
+}
+
+func validateStartupConfig(cfg startupConfig) error {
+	if strings.TrimSpace(cfg.HandoffSecret) == "" {
+		hasHandoffURL := strings.TrimSpace(cfg.HandoffURL) != ""
+		isHTTPWithAppDomain := strings.EqualFold(strings.TrimSpace(cfg.AuthMode), "http") && strings.TrimSpace(cfg.AppDomain) != ""
+		if hasHandoffURL || isHTTPWithAppDomain {
+			return errors.New("ARTIFACT_HANDOFF_SECRET / --handoff-secret is required when --handoff-url is set or when --auth-mode=http with --app-domain")
+		}
+	}
+	return nil
 }
 
 func envOrDefault(key, fallback string) string {

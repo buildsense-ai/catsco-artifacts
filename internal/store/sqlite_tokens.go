@@ -11,10 +11,17 @@ import (
 	"github.com/buildsense-ai/catsco-artifacts/pkg/contract"
 )
 
-func (s *SQLiteStore) CreateAPIToken(ctx context.Context, rec APITokenRecord) (APITokenRecord, error) {
-	if rec.Token.CreatedAt.IsZero() {
-		rec.Token.CreatedAt = time.Now().UTC()
-	}
+const (
+	apiTokenColumns = `id, user_id, display_name, label, token_prefix, token_hash, created_at, last_used_at, revoked_at`
+
+	deviceCodeColumns = `device_code, user_code, label, status, user_id, display_name, token_id, token_prefix, minted_token_enc, expires_at, created_at, approved_at, consumed_at`
+)
+
+type sqlExecer interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+func insertAPITokenExec(ctx context.Context, exec sqlExecer, rec APITokenRecord) error {
 	var lastUsedRaw, revokedRaw string
 	if rec.Token.LastUsedAt != nil && !rec.Token.LastUsedAt.IsZero() {
 		lastUsedRaw = rec.Token.LastUsedAt.UTC().Format(fixedRFC3339NanoUTC)
@@ -22,12 +29,8 @@ func (s *SQLiteStore) CreateAPIToken(ctx context.Context, rec APITokenRecord) (A
 	if rec.Token.RevokedAt != nil && !rec.Token.RevokedAt.IsZero() {
 		revokedRaw = rec.Token.RevokedAt.UTC().Format(fixedRFC3339NanoUTC)
 	}
-
-	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO api_tokens (
-			id, user_id, display_name, label, token_prefix, token_hash,
-			created_at, last_used_at, revoked_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	_, err := exec.ExecContext(ctx, `
+		INSERT INTO api_tokens (`+apiTokenColumns+`) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		rec.Token.ID,
 		rec.Token.UserID,
 		rec.Token.DisplayName,
@@ -38,7 +41,14 @@ func (s *SQLiteStore) CreateAPIToken(ctx context.Context, rec APITokenRecord) (A
 		lastUsedRaw,
 		revokedRaw,
 	)
-	if err != nil {
+	return err
+}
+
+func (s *SQLiteStore) CreateAPIToken(ctx context.Context, rec APITokenRecord) (APITokenRecord, error) {
+	if rec.Token.CreatedAt.IsZero() {
+		rec.Token.CreatedAt = time.Now().UTC()
+	}
+	if err := insertAPITokenExec(ctx, s.db, rec); err != nil {
 		if isUniqueConstraintError(err) {
 			return APITokenRecord{}, ErrConflict
 		}
@@ -48,26 +58,17 @@ func (s *SQLiteStore) CreateAPIToken(ctx context.Context, rec APITokenRecord) (A
 }
 
 func (s *SQLiteStore) GetAPITokenByID(ctx context.Context, id string) (APITokenRecord, error) {
-	row := s.db.QueryRowContext(ctx, `
-		SELECT id, user_id, display_name, label, token_prefix, token_hash,
-		       created_at, last_used_at, revoked_at
-		FROM api_tokens WHERE id = ?`, id)
+	row := s.db.QueryRowContext(ctx, `SELECT `+apiTokenColumns+` FROM api_tokens WHERE id = ?`, id)
 	return scanAPIToken(row)
 }
 
 func (s *SQLiteStore) GetAPITokenByHash(ctx context.Context, tokenHash string) (APITokenRecord, error) {
-	row := s.db.QueryRowContext(ctx, `
-		SELECT id, user_id, display_name, label, token_prefix, token_hash,
-		       created_at, last_used_at, revoked_at
-		FROM api_tokens WHERE token_hash = ?`, tokenHash)
+	row := s.db.QueryRowContext(ctx, `SELECT `+apiTokenColumns+` FROM api_tokens WHERE token_hash = ?`, tokenHash)
 	return scanAPIToken(row)
 }
 
 func (s *SQLiteStore) ListAPITokens(ctx context.Context, userID string, includeRevoked bool) ([]contract.APIToken, error) {
-	query := `
-		SELECT id, user_id, display_name, label, token_prefix, token_hash,
-		       created_at, last_used_at, revoked_at
-		FROM api_tokens WHERE user_id = ?`
+	query := `SELECT ` + apiTokenColumns + ` FROM api_tokens WHERE user_id = ?`
 	if !includeRevoked {
 		query += ` AND revoked_at = ''`
 	}
@@ -184,11 +185,8 @@ func (s *SQLiteStore) CreateDeviceCode(ctx context.Context, rec DeviceCodeRecord
 	_, _ = s.db.ExecContext(ctx, `DELETE FROM cli_device_codes WHERE expires_at < ?`, cutoff)
 
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO cli_device_codes (
-			device_code, user_code, label, status, user_id, display_name,
-			token_id, token_prefix, minted_token_enc, expires_at, created_at,
-			approved_at, consumed_at
-		) VALUES (?, ?, ?, ?, '', '', '', '', '', ?, ?, '', '')`,
+		INSERT INTO cli_device_codes (`+deviceCodeColumns+`)
+		VALUES (?, ?, ?, ?, '', '', '', '', '', ?, ?, '', '')`,
 		rec.DeviceCode,
 		rec.UserCode,
 		rec.Label,
@@ -203,15 +201,6 @@ func (s *SQLiteStore) CreateDeviceCode(ctx context.Context, rec DeviceCodeRecord
 		return DeviceCodeRecord{}, fmt.Errorf("insert device code: %w", err)
 	}
 	return rec, nil
-}
-
-func (s *SQLiteStore) GetDeviceCode(ctx context.Context, deviceCode string) (DeviceCodeRecord, error) {
-	rec, _, err := s.scanDeviceCode(s.db.QueryRowContext(ctx, `
-		SELECT device_code, user_code, label, status, user_id, display_name,
-		       token_id, token_prefix, minted_token_enc, expires_at, created_at,
-		       approved_at, consumed_at
-		FROM cli_device_codes WHERE device_code = ?`, deviceCode))
-	return rec, err
 }
 
 func (s *SQLiteStore) ApproveDeviceCode(ctx context.Context, userCode string, approval DeviceApproval) (DeviceCodeRecord, error) {
@@ -229,11 +218,7 @@ func (s *SQLiteStore) ApproveDeviceCode(ctx context.Context, userCode string, ap
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	rec, _, err := s.scanDeviceCode(tx.QueryRowContext(ctx, `
-		SELECT device_code, user_code, label, status, user_id, display_name,
-		       token_id, token_prefix, minted_token_enc, expires_at, created_at,
-		       approved_at, consumed_at
-		FROM cli_device_codes WHERE user_code = ?`, userCode))
+	rec, _, err := s.scanDeviceCode(tx.QueryRowContext(ctx, `SELECT `+deviceCodeColumns+` FROM cli_device_codes WHERE user_code = ?`, userCode))
 	if err != nil {
 		return DeviceCodeRecord{}, err
 	}
@@ -281,29 +266,23 @@ func (s *SQLiteStore) ApproveDeviceCode(ctx context.Context, userCode string, ap
 	}
 
 	if approval.TokenHash != "" {
-		_, err = tx.ExecContext(ctx, `
-			INSERT INTO api_tokens (
-				id, user_id, display_name, label, token_prefix, token_hash,
-				created_at, last_used_at, revoked_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, '', '')`,
-			approval.TokenID,
-			approval.UserID,
-			approval.DisplayName,
-			finalLabel,
-			approval.TokenPrefix,
-			approval.TokenHash,
-			approval.ApprovedAt.UTC().Format(fixedRFC3339NanoUTC),
-		)
+		err = insertAPITokenExec(ctx, tx, APITokenRecord{
+			Token: contract.APIToken{
+				ID:          approval.TokenID,
+				UserID:      approval.UserID,
+				DisplayName: approval.DisplayName,
+				Label:       finalLabel,
+				TokenPrefix: approval.TokenPrefix,
+				CreatedAt:   approval.ApprovedAt,
+			},
+			TokenHash: approval.TokenHash,
+		})
 		if err != nil {
 			return DeviceCodeRecord{}, fmt.Errorf("insert approved device api token: %w", err)
 		}
 	}
 
-	updated, _, err := s.scanDeviceCode(tx.QueryRowContext(ctx, `
-		SELECT device_code, user_code, label, status, user_id, display_name,
-		       token_id, token_prefix, minted_token_enc, expires_at, created_at,
-		       approved_at, consumed_at
-		FROM cli_device_codes WHERE device_code = ?`, rec.DeviceCode))
+	updated, _, err := s.scanDeviceCode(tx.QueryRowContext(ctx, `SELECT `+deviceCodeColumns+` FROM cli_device_codes WHERE device_code = ?`, rec.DeviceCode))
 	if err != nil {
 		return DeviceCodeRecord{}, err
 	}
@@ -330,11 +309,7 @@ func (s *SQLiteStore) ConsumeDeviceCode(ctx context.Context, deviceCode string, 
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	rec, encToken, err := s.scanDeviceCode(tx.QueryRowContext(ctx, `
-		SELECT device_code, user_code, label, status, user_id, display_name,
-		       token_id, token_prefix, minted_token_enc, expires_at, created_at,
-		       approved_at, consumed_at
-		FROM cli_device_codes WHERE device_code = ?`, deviceCode))
+	rec, encToken, err := s.scanDeviceCode(tx.QueryRowContext(ctx, `SELECT `+deviceCodeColumns+` FROM cli_device_codes WHERE device_code = ?`, deviceCode))
 	if err != nil {
 		return DeviceCodeRecord{}, "", err
 	}

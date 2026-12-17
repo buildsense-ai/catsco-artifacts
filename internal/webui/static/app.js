@@ -1,8 +1,7 @@
 (() => {
   "use strict";
 
-  const STORAGE_TOKEN_KEY = "catsco_ui_token";
-  const STORAGE_LANG_KEY = "catsco_ui_lang";
+  const UI = window.CatscoUI;
 
   const I18N = {
     zh: {
@@ -319,17 +318,11 @@
     },
   };
 
-  function initialLang() {
-    const saved = localStorage.getItem(STORAGE_LANG_KEY);
-    if (saved === "zh" || saved === "en") return saved;
-    return "zh";
-  }
-
   const state = {
-    lang: initialLang(),
+    lang: UI.initialLang(),
     devContext: null,
     whoami: null,
-    token: localStorage.getItem(STORAGE_TOKEN_KEY) || "",
+    token: UI.loadToken(),
     activeTab: "artifacts",
     filterMine: false,
     artifacts: [],
@@ -343,12 +336,7 @@
     inbox: { sessions: [], messages: [] },
   };
 
-  function t(key, ...args) {
-    const dict = I18N[state.lang] || I18N.zh;
-    const val = dict[key] !== undefined ? dict[key] : I18N.en[key];
-    if (typeof val === "function") return val(...args);
-    return val !== undefined ? val : key;
-  }
+  const t = UI.createTranslator(I18N, () => state.lang);
 
   const els = {
     devBadge: document.getElementById("dev-badge"),
@@ -438,37 +426,21 @@
   }
 
   function applyStaticI18n() {
-    document.documentElement.lang = state.lang === "zh" ? "zh-CN" : "en";
-    document.title = t("page_title");
-    els.langZhBtn.classList.toggle("active", state.lang === "zh");
-    els.langEnBtn.classList.toggle("active", state.lang === "en");
-
-    document.querySelectorAll("[data-i18n]").forEach((el) => {
-      const key = el.dataset.i18n;
+    UI.applyI18nDOM(state.lang, t, els, (el, key, lang) => {
       if (key === "inbox_desc") {
-        el.innerHTML = state.lang === "zh"
+        el.innerHTML = lang === "zh"
           ? '通过 <span class="mono">PLATFORM_API_URL</span> 投递到本地模拟 ChatHub 的会话与注入消息。'
           : 'Simulated CatsCompany ChatHub deliveries received via <span class="mono">PLATFORM_API_URL</span>.';
-      } else {
-        el.textContent = t(key);
+        return true;
       }
+      return false;
     });
-    document.querySelectorAll("[data-i18n-placeholder]").forEach((el) => {
-      el.setAttribute("placeholder", t(el.dataset.i18nPlaceholder));
-    });
-    document.querySelectorAll("[data-i18n-title]").forEach((el) => {
-      el.setAttribute("title", t(el.dataset.i18nTitle));
-    });
-
-    if (els.accountSelect && els.accountSelect.options.length > 0 && els.accountSelect.options[0].value === "") {
-      els.accountSelect.options[0].textContent = t("anon_option");
-    }
   }
 
   function setLang(lang) {
     if (lang !== "zh" && lang !== "en") return;
     state.lang = lang;
-    localStorage.setItem(STORAGE_LANG_KEY, lang);
+    UI.saveLang(lang);
     applyStaticI18n();
     renderVisitorSummary();
     renderArtifactList();
@@ -484,20 +456,8 @@
   }
 
   function setToken(newToken, syncCookie) {
-    state.token = (newToken || "").trim();
-    if (state.token) {
-      localStorage.setItem(STORAGE_TOKEN_KEY, state.token);
-    } else {
-      localStorage.removeItem(STORAGE_TOKEN_KEY);
-    }
+    state.token = UI.persistToken(newToken, state.devContext, syncCookie);
     els.tokenInput.value = state.token;
-    if (syncCookie && state.devContext && state.devContext.auth_dev_mode) {
-      if (state.token) {
-        document.cookie = `catsco_session=${encodeURIComponent(state.token)}; Path=/; SameSite=Lax`;
-      } else {
-        document.cookie = "catsco_session=; Path=/; Max-Age=0; SameSite=Lax";
-      }
-    }
     renderVisitorSummary();
   }
 
@@ -529,10 +489,7 @@
   }
 
   async function api(method, path, body) {
-    const headers = { Accept: "application/json" };
-    if (state.token) {
-      headers.Authorization = `Bearer ${state.token}`;
-    }
+    const headers = UI.authHeaders(state.token);
     const init = { method, headers };
     if (body !== undefined) {
       headers["Content-Type"] = "application/json";
@@ -563,49 +520,17 @@
   }
 
   async function loadDevContext() {
-    try {
-      const resp = await fetch("/v1/dev/context", { headers: { Accept: "application/json" } });
-      if (!resp.ok) {
-        state.devContext = null;
-        return;
-      }
-      const data = await resp.json();
-      if (!data || !data.dev_mode) {
-        state.devContext = null;
-        return;
-      }
-      state.devContext = data;
-      els.devBadge.classList.remove("hidden");
-
-      if (data.auth_dev_mode && Array.isArray(data.accounts) && data.accounts.length > 0) {
-        els.devAccountControl.classList.remove("hidden");
-        els.accountSelect.innerHTML = "";
-
-        const anonOpt = document.createElement("option");
-        anonOpt.value = "";
-        anonOpt.textContent = t("anon_option");
-        els.accountSelect.appendChild(anonOpt);
-
-        for (const acct of data.accounts) {
-          const opt = document.createElement("option");
-          opt.value = acct.token;
-          opt.textContent = `${acct.display_name} (${acct.user_id})`;
-          els.accountSelect.appendChild(opt);
-        }
-
-        if (!state.token) {
-          setToken(data.accounts[0].token, true);
-        } else {
-          setToken(state.token, true);
-        }
-        els.accountSelect.value = state.token;
-      }
-
-      if (data.inbox_enabled) {
-        els.tabInboxBtn.classList.remove("hidden");
-      }
-    } catch {
-      state.devContext = null;
+    const data = await UI.loadDevContext({
+      els,
+      getToken: () => state.token,
+      setToken,
+      t,
+      onDevContext: (ctx) => {
+        state.devContext = ctx;
+      },
+    });
+    if (data && data.inbox_enabled) {
+      els.tabInboxBtn.classList.remove("hidden");
     }
   }
 

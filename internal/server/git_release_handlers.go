@@ -34,12 +34,8 @@ func (s *Server) gitURL(r *http.Request, art contract.Artifact) string {
 	if base := strings.TrimRight(strings.TrimSpace(s.cfg.PublicBaseURL), "/"); base != "" {
 		return fmt.Sprintf("%s/git/%s.git", base, art.ID)
 	}
-	if r != nil && strings.TrimSpace(r.Host) != "" {
-		scheme := s.cfg.Scheme
-		if r.TLS != nil {
-			scheme = "https"
-		}
-		return fmt.Sprintf("%s://%s/git/%s.git", scheme, r.Host, art.ID)
+	if base := s.requestHostBaseURL(r); base != "" {
+		return fmt.Sprintf("%s/git/%s.git", base, art.ID)
 	}
 	if s.publicPort != "" {
 		return fmt.Sprintf("%s://artifact.%s:%s/git/%s.git", s.cfg.Scheme, s.cfg.Domain, s.publicPort, art.ID)

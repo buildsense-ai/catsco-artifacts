@@ -714,5 +714,73 @@ func TestControlPlaneUIProductionOpenFlowAndDevLoginGuard(t *testing.T) {
 	}
 }
 
+func TestSubdomainFriendsSessionWithNilAuthVerifierDoesNotPanic(t *testing.T) {
+	dataDir := t.TempDir()
+	st, err := store.OpenSQLite(filepath.Join(dataDir, "nil-auth.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	art, err := st.CreateArtifact(context.Background(), contract.Artifact{
+		ID:         "art_nil_auth_friends",
+		Slug:       "nil-auth-friends",
+		Title:      "Nil Auth Friends",
+		OwnerID:    "user-alice",
+		Visibility: contract.VisibilityFriends,
+	})
+	if err != nil {
+		t.Fatalf("CreateArtifact: %v", err)
+	}
+
+	pipe := release.NewPipeline(release.Config{Store: st, DataDir: dataDir})
+	if _, _, err := pipe.DeployArchive(context.Background(), art.ID, strings.NewReader(string(makeTarGz(t, map[string]string{
+		"index.html": "<html>friends-ok</html>",
+	})))); err != nil {
+		t.Fatalf("DeployArchive: %v", err)
+	}
+
+	const secret = "nil-auth-secret"
+	srvHandler := server.New(server.Config{
+		Store:         st,
+		Auth:          nil,
+		Pipeline:      pipe,
+		Domain:        "catsco.cc",
+		AppDomain:     "app.catsco.fun",
+		Scheme:        "https",
+		HandoffSecret: secret,
+	})
+
+	codec := auth.NewHandoffCodec(secret, time.Now)
+
+	// Non-owner with valid catsco_app_session must receive 403 Forbidden (not panic on nil Auth).
+	bobCookieVal, _, err := codec.MintAppSession("user-bob", "Bob", art.Slug)
+	if err != nil {
+		t.Fatalf("MintAppSession bob: %v", err)
+	}
+	bobReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	bobReq.Host = art.Slug + ".app.catsco.fun"
+	bobReq.AddCookie(&http.Cookie{Name: auth.AppSessionCookieName, Value: bobCookieVal})
+	bobRec := httptest.NewRecorder()
+	srvHandler.ServeHTTP(bobRec, bobReq)
+	if bobRec.Code != http.StatusForbidden {
+		t.Fatalf("non-owner GET friends artifact with nil Auth: status=%d body=%s, want 403", bobRec.Code, bobRec.Body.String())
+	}
+
+	// Owner with valid catsco_app_session still accesses their own friends Artifact cleanly.
+	aliceCookieVal, _, err := codec.MintAppSession("user-alice", "Alice", art.Slug)
+	if err != nil {
+		t.Fatalf("MintAppSession alice: %v", err)
+	}
+	aliceReq := httptest.NewRequest(http.MethodGet, "/", nil)
+	aliceReq.Host = art.Slug + ".app.catsco.fun"
+	aliceReq.AddCookie(&http.Cookie{Name: auth.AppSessionCookieName, Value: aliceCookieVal})
+	aliceRec := httptest.NewRecorder()
+	srvHandler.ServeHTTP(aliceRec, aliceReq)
+	if aliceRec.Code != http.StatusOK || !strings.Contains(aliceRec.Body.String(), "friends-ok") {
+		t.Fatalf("owner GET friends artifact with nil Auth: status=%d body=%s, want 200", aliceRec.Code, aliceRec.Body.String())
+	}
+}
+
 
 

@@ -5,6 +5,15 @@ import "time"
 // PATPrefix is the canonical prefix for user-owned Personal API Keys (PATs).
 const PATPrefix = "catsco_pat_"
 
+// AuthMethod identifies how a Visitor authenticated to the Control Plane.
+type AuthMethod string
+
+const (
+	AuthMethodBearer  AuthMethod = "bearer"
+	AuthMethodSession AuthMethod = "session"
+	AuthMethodPAT     AuthMethod = "pat"
+)
+
 // APIToken is the public metadata view of a user-owned Personal API Key.
 // Raw secrets and SHA-256 hashes are never serialized here.
 type APIToken struct {
@@ -36,12 +45,12 @@ type ListTokensResponse struct {
 
 // WhoAmIResponse is the payload for GET /v1/whoami.
 type WhoAmIResponse struct {
-	Authenticated bool   `json:"authenticated"`
-	UserID        string `json:"user_id,omitempty"`
-	DisplayName   string `json:"display_name,omitempty"`
-	AuthMethod    string `json:"auth_method,omitempty"`
-	TokenID       string `json:"token_id,omitempty"`
-	TokenLabel    string `json:"token_label,omitempty"`
+	Authenticated bool       `json:"authenticated"`
+	UserID        string     `json:"user_id,omitempty"`
+	DisplayName   string     `json:"display_name,omitempty"`
+	AuthMethod    AuthMethod `json:"auth_method,omitempty"`
+	TokenID       string     `json:"token_id,omitempty"`
+	TokenLabel    string     `json:"token_label,omitempty"`
 }
 
 // DeviceCodeStatus tracks the lifecycle state of a CLI OAuth Device Flow code.

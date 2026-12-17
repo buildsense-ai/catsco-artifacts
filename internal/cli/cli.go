@@ -7,7 +7,9 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 )
@@ -202,7 +204,7 @@ func resolveEffectiveOptions(opts *globalOptions, ioCfg IO, strictConfig bool) e
 	if !opts.tokenSetByFlag {
 		if envTok := strings.TrimSpace(ioCfg.Getenv("ARTIFACT_TOKEN")); envTok != "" {
 			opts.token = envTok
-		} else if strings.TrimSpace(savedCfg.Token) != "" {
+		} else if strings.TrimSpace(savedCfg.Token) != "" && serversMatch(opts.serverURL, savedCfg.Server) {
 			opts.token = strings.TrimSpace(savedCfg.Token)
 		}
 	} else {
@@ -210,6 +212,37 @@ func resolveEffectiveOptions(opts *globalOptions, ioCfg IO, strictConfig bool) e
 	}
 
 	return nil
+}
+
+func normalizeServerURL(raw string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return strings.ToLower(trimmed)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		port = ""
+	}
+	hostPort := host
+	if port != "" {
+		hostPort = net.JoinHostPort(host, port)
+	} else if strings.Contains(host, ":") {
+		hostPort = "[" + host + "]"
+	}
+	path := strings.TrimRight(u.Path, "/")
+	return scheme + "://" + hostPort + path
+}
+
+func serversMatch(a, b string) bool {
+	na := normalizeServerURL(a)
+	nb := normalizeServerURL(b)
+	return na != "" && na == nb
 }
 
 // parseInterspersedFlags allows flags and positional arguments in any order

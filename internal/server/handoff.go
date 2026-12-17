@@ -108,15 +108,12 @@ func (s *Server) resolveSubdomainIdentity(r *http.Request, art contract.Artifact
 					UserID:        claims.UserID,
 					DisplayName:   claims.DisplayName,
 				}
-				if art.Visibility == contract.VisibilityFriends && ident.UserID != art.OwnerID {
-					friendIdent, friendErr := s.cfg.Auth.Verify(r.Context(), auth.VerifyRequest{
-						UserID:        ident.UserID,
-						FriendOfOwner: art.OwnerID,
-					})
+				if art.Visibility == contract.VisibilityFriends {
+					isFriend, friendErr := s.verifyFriendAccess(r.Context(), ident.UserID, art.OwnerID)
 					if friendErr != nil {
 						return auth.Identity{}, false, friendErr
 					}
-					ident.IsFriend = friendIdent.Authenticated && friendIdent.IsFriend
+					ident.IsFriend = isFriend
 				}
 				return ident, true, nil
 			}
@@ -199,6 +196,27 @@ func isRequestHTTPS(r *http.Request, cfgScheme string) bool {
 		}
 	}
 	return false
+}
+
+func requestScheme(r *http.Request, cfgScheme string) string {
+	if isRequestHTTPS(r, cfgScheme) {
+		return "https"
+	}
+	if scheme := strings.ToLower(strings.TrimSpace(cfgScheme)); scheme != "" {
+		return scheme
+	}
+	return "http"
+}
+
+func (s *Server) requestHostBaseURL(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	host := strings.TrimSpace(r.Host)
+	if host == "" {
+		return ""
+	}
+	return requestScheme(r, s.cfg.Scheme) + "://" + host
 }
 
 func stripCookieByName(cookieHeader, dropName string) string {
