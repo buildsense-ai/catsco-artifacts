@@ -42,6 +42,7 @@
       <div class="tabs" role="tablist">
         <button class="tab active" data-tab="artifacts" role="tab" aria-selected="true" data-i18n="tab_artifacts">Artifacts</button>
         <button class="tab" data-tab="grants" role="tab" aria-selected="false" data-i18n="tab_grants">Session Grants</button>
+        <button class="tab" data-tab="tokens" role="tab" aria-selected="false" data-i18n="tab_tokens">API 密钥</button>
         <button id="tab-inbox-btn" class="tab hidden" data-tab="inbox" role="tab" aria-selected="false"><span data-i18n="tab_inbox">本地收件箱</span> <span id="inbox-count" class="count-pill">0</span></button>
       </div>
       <div id="visitor-summary" class="visitor-summary"></div>
@@ -120,6 +121,44 @@
           <button id="refresh-grants-btn" type="button" class="btn btn-secondary btn-compact" data-i18n="reload">重新加载</button>
         </div>
         <div id="all-grants-container" class="stack"></div>
+      </section>
+
+      <!-- Personal API Keys View -->
+      <section id="view-tokens" class="view hidden">
+        <div class="panel-header">
+          <div>
+            <h2 data-i18n="tab_tokens">API 密钥</h2>
+            <p class="muted" data-i18n="tokens_desc">为不同设备与 Agent Harness（如 XiaoBa、Claude Code、本地 artifact-cli）签发独立的 Personal API Key。完整密钥仅在创建时展示一次，可随时单独撤销。</p>
+          </div>
+          <button id="refresh-tokens-btn" type="button" class="btn btn-secondary btn-compact" data-i18n="reload">重新加载</button>
+        </div>
+
+        <div class="stack">
+          <form id="create-token-form" class="card">
+            <div class="card-title" data-i18n="create_token_title">生成新 API 密钥</div>
+            <div class="field-row">
+              <div class="field grow">
+                <label for="create-token-label" data-i18n="token_label_field">设备 / 用途标签</label>
+                <input id="create-token-label" name="label" class="input" data-i18n-placeholder="token_label_placeholder" placeholder="例如：MacBook Pro / XiaoBa / Claude Code" maxlength="128" required>
+              </div>
+              <button type="submit" class="btn btn-primary align-end" data-i18n="create_token_btn">生成密钥</button>
+            </div>
+          </form>
+
+          <div id="created-token-banner" class="secret-banner hidden">
+            <div class="secret-banner-head">
+              <strong data-i18n="token_once_title">请立即复制保存你的新 API 密钥（仅显示这一次）</strong>
+              <button id="dismiss-token-banner-btn" type="button" class="btn btn-secondary btn-compact" data-i18n="dismiss_btn">关闭</button>
+            </div>
+            <div class="secret-value-row">
+              <code id="created-token-value" class="secret-code mono"></code>
+              <button id="copy-token-btn" type="button" class="btn btn-primary btn-compact" data-i18n="copy_btn">复制密钥</button>
+            </div>
+            <p class="muted" data-i18n="token_once_hint">服务端仅保存 SHA-256 哈希，关闭后无法再次查看明文。如需在终端免复制登录，也可直接运行 artifact-cli login。</p>
+          </div>
+
+          <div id="tokens-list" class="stack"></div>
+        </div>
       </section>
 
       <!-- Local Dev Inbox View -->

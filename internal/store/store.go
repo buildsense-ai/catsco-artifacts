@@ -12,6 +12,7 @@ import (
 var (
 	ErrNotFound = errors.New("not found")
 	ErrConflict = errors.New("conflict")
+	ErrExpired  = errors.New("expired")
 )
 
 // Options configures optional Store behavior such as AES-256-GCM encryption
@@ -60,6 +61,41 @@ type ScheduleRun struct {
 	LastError    string
 }
 
+// APITokenRecord pairs public APIToken metadata with its SHA-256 hash stored at rest.
+type APITokenRecord struct {
+	Token     contract.APIToken
+	TokenHash string
+}
+
+// DeviceCodeRecord tracks a pending, approved, consumed, or expired CLI Device Flow session.
+type DeviceCodeRecord struct {
+	DeviceCode  string
+	UserCode    string
+	Label       string
+	Status      contract.DeviceCodeStatus
+	UserID      string
+	DisplayName string
+	TokenID     string
+	TokenPrefix string
+	ExpiresAt   time.Time
+	CreatedAt   time.Time
+	ApprovedAt  *time.Time
+	ConsumedAt  *time.Time
+}
+
+// DeviceApproval holds the minted PAT and signed-in identity applied when a
+// browser user approves a Device Flow user_code.
+type DeviceApproval struct {
+	UserID      string
+	DisplayName string
+	Label       string
+	TokenID     string
+	TokenPrefix string
+	TokenHash   string
+	RawToken    string
+	ApprovedAt  time.Time
+}
+
 // Store is the control-plane persistence seam for Artifacts, Releases, and Session Grants.
 type Store interface {
 	CreateArtifact(ctx context.Context, art contract.Artifact) (contract.Artifact, error)
@@ -88,6 +124,18 @@ type Store interface {
 
 	RecordScheduleRun(ctx context.Context, run ScheduleRun) error
 	GetScheduleRun(ctx context.Context, artifactID, scheduleName string) (ScheduleRun, error)
+
+	CreateAPIToken(ctx context.Context, rec APITokenRecord) (APITokenRecord, error)
+	GetAPITokenByID(ctx context.Context, id string) (APITokenRecord, error)
+	GetAPITokenByHash(ctx context.Context, tokenHash string) (APITokenRecord, error)
+	ListAPITokens(ctx context.Context, userID string, includeRevoked bool) ([]contract.APIToken, error)
+	TouchAPITokenLastUsed(ctx context.Context, id string, usedAt time.Time) error
+	RevokeAPIToken(ctx context.Context, id string, revokedAt time.Time) error
+
+	CreateDeviceCode(ctx context.Context, rec DeviceCodeRecord) (DeviceCodeRecord, error)
+	GetDeviceCode(ctx context.Context, deviceCode string) (DeviceCodeRecord, error)
+	ApproveDeviceCode(ctx context.Context, userCode string, approval DeviceApproval) (DeviceCodeRecord, error)
+	ConsumeDeviceCode(ctx context.Context, deviceCode string, now time.Time) (DeviceCodeRecord, string, error)
 
 	Close() error
 }

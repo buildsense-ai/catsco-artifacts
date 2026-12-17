@@ -21,13 +21,22 @@ func Handler() http.Handler {
 
 // IndexHandler serves the embedded index.html document directly (used for GET /).
 func IndexHandler() http.Handler {
-	indexHTML, err := embeddedAssets.ReadFile("static/index.html")
+	return serveEmbeddedHTML("static/index.html")
+}
+
+// CLIAuthHandler serves the embedded browser Device Flow approval page (GET /cli-auth).
+func CLIAuthHandler() http.Handler {
+	return serveEmbeddedHTML("static/cli-auth.html")
+}
+
+func serveEmbeddedHTML(assetPath string) http.Handler {
+	doc, err := embeddedAssets.ReadFile(assetPath)
 	if err != nil {
-		panic("webui: missing embedded static/index.html: " + err.Error())
+		panic("webui: missing embedded " + assetPath + ": " + err.Error())
 	}
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	return http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(indexHTML)
+		_, _ = w.Write(doc)
 	})
 }

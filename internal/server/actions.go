@@ -314,7 +314,7 @@ func (s *Server) loadAuthorizedLiveManifest(w http.ResponseWriter, r *http.Reque
 		return contract.Artifact{}, contract.Release{}, contract.Manifest{}, auth.Identity{}, false
 	}
 
-	ident, err := s.cfg.Auth.Verify(r.Context(), auth.ExtractVerifyRequest(r, art.OwnerID))
+	ident, err := s.verifyIdentity(r.Context(), auth.ExtractVerifyRequest(r, friendCheckOwner(art)))
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "auth_error", "failed to verify identity")
 		return contract.Artifact{}, contract.Release{}, contract.Manifest{}, auth.Identity{}, false

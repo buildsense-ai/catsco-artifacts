@@ -50,7 +50,7 @@ func (s *Server) handleCreateOrUpdateGrant(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	ident, err := s.cfg.Auth.Verify(r.Context(), auth.ExtractVerifyRequest(r, art.OwnerID))
+	ident, err := s.verifyIdentity(r.Context(), auth.ExtractVerifyRequest(r, friendCheckOwner(art)))
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "auth_error", "failed to verify identity")
 		return
@@ -196,7 +196,7 @@ func (s *Server) writeListedGrants(w http.ResponseWriter, r *http.Request, filte
 }
 
 func (s *Server) requireAuthenticatedVisitor(w http.ResponseWriter, r *http.Request) (auth.Identity, bool) {
-	ident, err := s.cfg.Auth.Verify(r.Context(), auth.ExtractVerifyRequest(r, ""))
+	ident, err := s.verifyIdentity(r.Context(), auth.ExtractVerifyRequest(r, ""))
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "auth_error", "failed to verify identity")
 		return auth.Identity{}, false

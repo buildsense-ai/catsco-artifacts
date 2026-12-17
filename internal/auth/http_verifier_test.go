@@ -36,6 +36,15 @@ func TestHTTPVerifier(t *testing.T) {
 				})
 				return
 			}
+			if uid := r.URL.Query().Get("user_id"); uid != "" && r.URL.Query().Get("friend_of_owner") != "" {
+				isFriend := uid == "user-bob" && r.URL.Query().Get("friend_of_owner") == "user-alice"
+				_ = json.NewEncoder(w).Encode(auth.Identity{
+					Authenticated: true,
+					UserID:        uid,
+					IsFriend:      isFriend,
+				})
+				return
+			}
 			w.WriteHeader(http.StatusUnauthorized)
 		}
 	}))
@@ -98,4 +107,57 @@ func TestHTTPVerifier(t *testing.T) {
 			t.Fatal("expected error on upstream 500")
 		}
 	})
+
+	t.Run("forwards user_id and friend_of_owner for PAT friend lookup", func(t *testing.T) {
+		bobFriend, err := v.Verify(context.Background(), auth.VerifyRequest{
+			UserID:        "user-bob",
+			FriendOfOwner: "user-alice",
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !bobFriend.IsFriend {
+			t.Fatalf("expected bob to be friend of alice, got %+v", bobFriend)
+		}
+
+		carolFriend, err := v.Verify(context.Background(), auth.VerifyRequest{
+			UserID:        "user-carol",
+			FriendOfOwner: "user-alice",
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if carolFriend.IsFriend {
+			t.Fatalf("expected carol NOT to be friend of alice, got %+v", carolFriend)
+		}
+	})
+}
+
+func TestDevVerifierFriendLookupByUserID(t *testing.T) {
+	dev := auth.NewDevVerifier()
+	dev.AddUser("alice-tok", "user-alice", "Alice")
+	dev.AddUser("bob-tok", "user-bob", "Bob")
+	dev.AddFriend("user-alice", "user-bob")
+
+	friendIdent, err := dev.Verify(context.Background(), auth.VerifyRequest{
+		UserID:        "user-bob",
+		FriendOfOwner: "user-alice",
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !friendIdent.Authenticated || !friendIdent.IsFriend {
+		t.Fatalf("expected authenticated friend for user-bob, got %+v", friendIdent)
+	}
+
+	nonFriendIdent, err := dev.Verify(context.Background(), auth.VerifyRequest{
+		UserID:        "user-carol",
+		FriendOfOwner: "user-alice",
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if nonFriendIdent.IsFriend {
+		t.Fatalf("expected carol not to be friend, got %+v", nonFriendIdent)
+	}
 }

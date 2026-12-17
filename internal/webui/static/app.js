@@ -17,6 +17,7 @@
       reload: "重新加载",
       tab_artifacts: "Artifacts",
       tab_grants: "Session Grants",
+      tab_tokens: "API 密钥",
       tab_inbox: "本地收件箱",
       filter_visible: "全部可见",
       filter_mine: "我的",
@@ -136,6 +137,29 @@
       toast_create_err: (m) => `创建失败：${m}`,
       toast_inbox_cleared: "本地模拟收件箱已清空。",
       toast_inbox_clear_err: (m) => `清空收件箱失败：${m}`,
+      tokens_desc: "为不同设备与 Agent Harness（如 XiaoBa、Claude Code、本地 artifact-cli）签发独立的 Personal API Key。完整密钥仅在创建时展示一次，可随时单独撤销。",
+      create_token_title: "生成新 API 密钥",
+      token_label_field: "设备 / 用途标签",
+      token_label_placeholder: "例如：MacBook Pro / XiaoBa / Claude Code",
+      create_token_btn: "生成密钥",
+      token_once_title: "请立即复制保存你的新 API 密钥（仅显示这一次）",
+      token_once_hint: "服务端仅保存 SHA-256 哈希，关闭后无法再次查看明文。如需在终端免复制登录，也可直接运行 artifact-cli login。",
+      copy_btn: "复制密钥",
+      dismiss_btn: "关闭",
+      revoke_btn: "撤销",
+      col_label: "标签",
+      col_prefix: "密钥前缀",
+      col_last_used: "最近使用",
+      never_used: "尚未使用",
+      no_tokens_title: "暂无 API 密钥",
+      no_tokens_desc: "在上方生成一个 Personal API Key，或在终端运行 artifact-cli login 自动授权设备。",
+      sign_in_tokens_desc: "请先登录账号、选择本地开发账号或输入 Bearer token 以管理你的 API 密钥。",
+      toast_token_created: (label) => `已生成 API 密钥「${label}」。`,
+      toast_token_create_err: (m) => `生成 API 密钥失败：${m}`,
+      toast_token_revoked: "API 密钥已撤销，立即失效。",
+      toast_token_revoke_err: (m) => `撤销 API 密钥失败：${m}`,
+      toast_tokens_load_err: (m) => `加载 API 密钥失败：${m}`,
+      toast_token_copied: "已复制到剪贴板。",
     },
     en: {
       page_title: "catsco-artifacts — Control Plane",
@@ -149,6 +173,7 @@
       reload: "Reload",
       tab_artifacts: "Artifacts",
       tab_grants: "Session Grants",
+      tab_tokens: "API Keys",
       tab_inbox: "Dev Inbox",
       filter_visible: "Visible",
       filter_mine: "Mine",
@@ -268,6 +293,29 @@
       toast_create_err: (m) => `Create failed: ${m}`,
       toast_inbox_cleared: "Local dev inbox cleared.",
       toast_inbox_clear_err: (m) => `Failed to clear inbox: ${m}`,
+      tokens_desc: "Issue independently revocable Personal API Keys for each device or Agent Harness (XiaoBa, Claude Code, local artifact-cli). Plaintext secrets are shown only once on creation.",
+      create_token_title: "Create New API Key",
+      token_label_field: "Device / Harness Label",
+      token_label_placeholder: "e.g. MacBook Pro / XiaoBa / Claude Code",
+      create_token_btn: "Create API Key",
+      token_once_title: "Copy your new API Key now (shown only once)",
+      token_once_hint: "Only a SHA-256 hash is stored on the server. For zero copy-paste CLI setup, run artifact-cli login.",
+      copy_btn: "Copy Key",
+      dismiss_btn: "Dismiss",
+      revoke_btn: "Revoke",
+      col_label: "Label",
+      col_prefix: "Prefix",
+      col_last_used: "Last Used",
+      never_used: "Never",
+      no_tokens_title: "No API Keys",
+      no_tokens_desc: "Create a Personal API Key above or run artifact-cli login to authorize a device.",
+      sign_in_tokens_desc: "Sign in, select a dev account, or provide a Bearer token to manage your API Keys.",
+      toast_token_created: (label) => `Created API Key "${label}".`,
+      toast_token_create_err: (m) => `Failed to create API Key: ${m}`,
+      toast_token_revoked: "API Key revoked immediately.",
+      toast_token_revoke_err: (m) => `Failed to revoke API Key: ${m}`,
+      toast_tokens_load_err: (m) => `Failed to load API Keys: ${m}`,
+      toast_token_copied: "Copied API Key to clipboard.",
     },
   };
 
@@ -280,6 +328,7 @@
   const state = {
     lang: initialLang(),
     devContext: null,
+    whoami: null,
     token: localStorage.getItem(STORAGE_TOKEN_KEY) || "",
     activeTab: "artifacts",
     filterMine: false,
@@ -290,6 +339,7 @@
     logs: null,
     artifactGrants: [],
     allGrants: [],
+    tokens: [],
     inbox: { sessions: [], messages: [] },
   };
 
@@ -317,6 +367,7 @@
     inboxCount: document.getElementById("inbox-count"),
     viewArtifacts: document.getElementById("view-artifacts"),
     viewGrants: document.getElementById("view-grants"),
+    viewTokens: document.getElementById("view-tokens"),
     viewInbox: document.getElementById("view-inbox"),
     filterAllBtn: document.getElementById("filter-all-btn"),
     filterMineBtn: document.getElementById("filter-mine-btn"),
@@ -325,6 +376,14 @@
     artifactDetail: document.getElementById("artifact-detail"),
     refreshGrantsBtn: document.getElementById("refresh-grants-btn"),
     allGrantsContainer: document.getElementById("all-grants-container"),
+    refreshTokensBtn: document.getElementById("refresh-tokens-btn"),
+    createTokenForm: document.getElementById("create-token-form"),
+    createTokenLabel: document.getElementById("create-token-label"),
+    createdTokenBanner: document.getElementById("created-token-banner"),
+    createdTokenValue: document.getElementById("created-token-value"),
+    copyTokenBtn: document.getElementById("copy-token-btn"),
+    dismissTokenBannerBtn: document.getElementById("dismiss-token-banner-btn"),
+    tokensList: document.getElementById("tokens-list"),
     inboxFilterMe: document.getElementById("inbox-filter-me"),
     refreshInboxBtn: document.getElementById("refresh-inbox-btn"),
     clearInboxBtn: document.getElementById("clear-inbox-btn"),
@@ -417,6 +476,7 @@
       renderEmptyDetail();
     }
     if (state.activeTab === "grants") renderAllGrants();
+    if (state.activeTab === "tokens") renderTokens();
     if (state.devContext && state.devContext.inbox_enabled) renderInbox();
   }
 
@@ -438,16 +498,31 @@
     renderVisitorSummary();
   }
 
+  function isSignedIn() {
+    return Boolean(state.token || (state.whoami && state.whoami.authenticated));
+  }
+
   function renderVisitorSummary() {
     const acct = currentDevAccount();
     if (acct) {
       const friends = acct.friends && acct.friends.length ? acct.friends.join(", ") : "";
       els.visitorSummary.textContent = t("visitor_user", acct.display_name, acct.user_id, friends);
+    } else if (state.whoami && state.whoami.authenticated) {
+      els.visitorSummary.textContent = t("visitor_user", state.whoami.display_name || state.whoami.user_id, state.whoami.user_id, "");
     } else if (state.token) {
       els.visitorSummary.textContent = t("visitor_token");
     } else {
       els.visitorSummary.textContent = t("visitor_anon");
     }
+  }
+
+  async function loadWhoAmI() {
+    try {
+      state.whoami = await api("GET", "/v1/whoami");
+    } catch {
+      state.whoami = null;
+    }
+    renderVisitorSummary();
   }
 
   async function api(method, path, body) {
@@ -620,10 +695,12 @@
     const acct = currentDevAccount();
     if (acct) {
       isOwner = acct.user_id === art.owner_id;
+    } else if (state.whoami && state.whoami.authenticated) {
+      isOwner = state.whoami.user_id === art.owner_id;
     }
 
     const reqs = [];
-    if (state.token) {
+    if (isSignedIn()) {
       reqs.push(
         api("GET", `/v1/apps/${encodeURIComponent(art.id)}/releases`)
           .then((res) => {
@@ -819,7 +896,7 @@
             <p class="muted">${escapeHtml(art.description || t("no_description"))}</p>
           </div>
           <div class="control-group">
-            ${art.visibility === "public" && state.token ? `<button id="fork-artifact-btn" type="button" class="btn btn-secondary btn-compact">${escapeHtml(t("fork_btn"))}</button>` : ""}
+            ${art.visibility === "public" && isSignedIn() ? `<button id="fork-artifact-btn" type="button" class="btn btn-secondary btn-compact">${escapeHtml(t("fork_btn"))}</button>` : ""}
             ${isOwner ? `<button id="delete-artifact-btn" type="button" class="btn btn-danger-outline btn-compact">${escapeHtml(t("delete_btn"))}</button>` : ""}
           </div>
         </div>
@@ -917,7 +994,7 @@
         </div>
         <div id="artifact-grants-list" class="stack-sm">${grantListHtml}</div>
 
-        ${state.token ? `
+        ${isSignedIn() ? `
           <form id="create-grant-form" class="stack-sm" style="margin-top: 14px; padding-top: 14px; border-top: 1px solid var(--border);">
             <div class="card-title">${escapeHtml(t("grant_form_title"))}</div>
             <div class="field-row">
@@ -1063,7 +1140,7 @@
   }
 
   function renderAllGrants() {
-    if (!state.token) {
+    if (!isSignedIn()) {
       els.allGrantsContainer.innerHTML = `<div class="empty-state"><p class="empty-title">${escapeHtml(t("sign_in_required_title"))}</p><p class="empty-desc">${escapeHtml(t("sign_in_required_desc"))}</p></div>`;
       return;
     }
@@ -1081,7 +1158,7 @@
   }
 
   async function loadAllGrants() {
-    if (!state.token) {
+    if (!isSignedIn()) {
       state.allGrants = [];
       renderAllGrants();
       return;
@@ -1094,6 +1171,79 @@
       showToast(t("toast_grants_load_err", err.message), "error");
     }
     renderAllGrants();
+  }
+
+  function renderTokens() {
+    if (!isSignedIn()) {
+      els.tokensList.innerHTML = `<div class="empty-state"><p class="empty-title">${escapeHtml(t("sign_in_required_title"))}</p><p class="empty-desc">${escapeHtml(t("sign_in_tokens_desc"))}</p></div>`;
+      return;
+    }
+    if (state.tokens.length === 0) {
+      els.tokensList.innerHTML = `<div class="empty-state"><p class="empty-title">${escapeHtml(t("no_tokens_title"))}</p><p class="empty-desc">${escapeHtml(t("no_tokens_desc"))}</p></div>`;
+      return;
+    }
+
+    const rows = state.tokens
+      .map(
+        (tok) => `
+          <tr>
+            <td><strong>${escapeHtml(tok.label)}</strong></td>
+            <td class="mono">${escapeHtml(tok.token_prefix)}...</td>
+            <td>${escapeHtml(formatTime(tok.created_at))}</td>
+            <td>${escapeHtml(tok.last_used_at ? formatTime(tok.last_used_at) : t("never_used"))}</td>
+            <td>
+              <button type="button" class="btn btn-danger-outline btn-compact token-revoke-btn" data-token-id="${escapeHtml(tok.id)}">${escapeHtml(t("revoke_btn"))}</button>
+            </td>
+          </tr>
+        `
+      )
+      .join("");
+
+    els.tokensList.innerHTML = `
+      <div class="card">
+        <table class="table">
+          <thead>
+            <tr>
+              <th>${escapeHtml(t("col_label"))}</th>
+              <th>${escapeHtml(t("col_prefix"))}</th>
+              <th>${escapeHtml(t("col_created"))}</th>
+              <th>${escapeHtml(t("col_last_used"))}</th>
+              <th>${escapeHtml(t("col_actions"))}</th>
+            </tr>
+          </thead>
+          <tbody>${rows}</tbody>
+        </table>
+      </div>
+    `;
+
+    els.tokensList.querySelectorAll(".token-revoke-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const tokenId = btn.dataset.tokenId;
+        try {
+          await api("DELETE", `/v1/tokens/${encodeURIComponent(tokenId)}`);
+          showToast(t("toast_token_revoked"));
+          await loadTokens();
+        } catch (err) {
+          showToast(t("toast_token_revoke_err", err.message), "error");
+        }
+      });
+    });
+  }
+
+  async function loadTokens() {
+    if (!isSignedIn()) {
+      state.tokens = [];
+      renderTokens();
+      return;
+    }
+    try {
+      const res = await api("GET", "/v1/tokens");
+      state.tokens = (res && res.tokens) || [];
+    } catch (err) {
+      state.tokens = [];
+      showToast(t("toast_tokens_load_err", err.message), "error");
+    }
+    renderTokens();
   }
 
   function renderInbox() {
@@ -1176,15 +1326,19 @@
     });
     els.viewArtifacts.classList.toggle("hidden", tabName !== "artifacts");
     els.viewGrants.classList.toggle("hidden", tabName !== "grants");
+    els.viewTokens.classList.toggle("hidden", tabName !== "tokens");
     els.viewInbox.classList.toggle("hidden", tabName !== "inbox");
 
     if (tabName === "grants") loadAllGrants();
+    if (tabName === "tokens") loadTokens();
     if (tabName === "inbox") loadInbox();
   }
 
   async function refreshAll() {
+    await loadWhoAmI();
     await loadArtifacts();
     if (state.activeTab === "grants") await loadAllGrants();
+    if (state.activeTab === "tokens") await loadTokens();
     if (state.devContext && state.devContext.inbox_enabled) await loadInbox();
   }
 
@@ -1198,12 +1352,16 @@
 
     els.accountSelect.addEventListener("change", async () => {
       setToken(els.accountSelect.value, true);
+      els.createdTokenValue.textContent = "";
+      els.createdTokenBanner.classList.add("hidden");
       state.selectedArtifactId = "";
       await refreshAll();
     });
 
     els.tokenApplyBtn.addEventListener("click", async () => {
       setToken(els.tokenInput.value, true);
+      els.createdTokenValue.textContent = "";
+      els.createdTokenBanner.classList.add("hidden");
       if (state.devContext && state.devContext.auth_dev_mode) {
         const match = currentDevAccount();
         els.accountSelect.value = match ? match.token : "";
@@ -1253,6 +1411,36 @@
     });
 
     els.refreshGrantsBtn.addEventListener("click", () => loadAllGrants());
+    els.refreshTokensBtn.addEventListener("click", () => loadTokens());
+    els.createTokenForm.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const label = els.createTokenLabel.value.trim();
+      if (!label) return;
+      try {
+        const created = await api("POST", "/v1/tokens", { label });
+        els.createTokenForm.reset();
+        els.createdTokenValue.textContent = created.token;
+        els.createdTokenBanner.classList.remove("hidden");
+        showToast(t("toast_token_created", created.label));
+        await loadTokens();
+      } catch (err) {
+        showToast(t("toast_token_create_err", err.message), "error");
+      }
+    });
+    els.copyTokenBtn.addEventListener("click", async () => {
+      const secret = els.createdTokenValue.textContent.trim();
+      if (!secret) return;
+      try {
+        await navigator.clipboard.writeText(secret);
+        showToast(t("toast_token_copied"));
+      } catch {
+        showToast(secret);
+      }
+    });
+    els.dismissTokenBannerBtn.addEventListener("click", () => {
+      els.createdTokenValue.textContent = "";
+      els.createdTokenBanner.classList.add("hidden");
+    });
     els.refreshInboxBtn.addEventListener("click", () => loadInbox());
     els.inboxFilterMe.addEventListener("change", () => loadInbox());
 

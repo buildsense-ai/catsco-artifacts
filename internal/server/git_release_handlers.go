@@ -77,7 +77,7 @@ func writeGitUnauthorized(w http.ResponseWriter, msg string) {
 }
 
 func (s *Server) authorizeGitRequest(w http.ResponseWriter, r *http.Request, art contract.Artifact, writeOp bool) bool {
-	ident, err := s.cfg.Auth.Verify(r.Context(), extractGitVerifyRequest(r, art.OwnerID))
+	ident, err := s.verifyIdentity(r.Context(), extractGitVerifyRequest(r, friendCheckOwner(art)))
 	if err != nil {
 		http.Error(w, "failed to verify identity", http.StatusBadGateway)
 		return false
@@ -183,7 +183,7 @@ func (s *Server) handleGitReceivePack(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) requireOwnerArtifact(w http.ResponseWriter, r *http.Request, forbiddenMsg string) (contract.Artifact, auth.Identity, bool) {
-	ident, err := s.cfg.Auth.Verify(r.Context(), auth.ExtractVerifyRequest(r, ""))
+	ident, err := s.verifyIdentity(r.Context(), auth.ExtractVerifyRequest(r, ""))
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "auth_error", "failed to verify identity")
 		return contract.Artifact{}, auth.Identity{}, false
@@ -317,7 +317,7 @@ func decodeOptionalJSON(r io.Reader, dst any) error {
 }
 
 func (s *Server) handleForkArtifact(w http.ResponseWriter, r *http.Request) {
-	ident, err := s.cfg.Auth.Verify(r.Context(), auth.ExtractVerifyRequest(r, ""))
+	ident, err := s.verifyIdentity(r.Context(), auth.ExtractVerifyRequest(r, ""))
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "auth_error", "failed to verify identity")
 		return
