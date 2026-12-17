@@ -32,7 +32,7 @@ func NewHTTPVerifier(endpoint string, client *http.Client) *HTTPVerifier {
 // Verify forwards BearerToken and/or CookieHeader to the upstream auth service
 // and decodes the resolved Visitor Identity.
 func (h *HTTPVerifier) Verify(ctx context.Context, req VerifyRequest) (Identity, error) {
-	if strings.TrimSpace(req.BearerToken) == "" && strings.TrimSpace(req.CookieHeader) == "" {
+	if strings.TrimSpace(req.BearerToken) == "" && strings.TrimSpace(req.CookieHeader) == "" && strings.TrimSpace(req.UserID) == "" {
 		return Identity{Authenticated: false}, nil
 	}
 
@@ -40,11 +40,14 @@ func (h *HTTPVerifier) Verify(ctx context.Context, req VerifyRequest) (Identity,
 	if err != nil {
 		return Identity{}, fmt.Errorf("invalid auth endpoint %q: %w", h.endpoint, err)
 	}
-	if req.FriendOfOwner != "" {
-		q := u.Query()
-		q.Set("friend_of_owner", req.FriendOfOwner)
-		u.RawQuery = q.Encode()
+	q := u.Query()
+	if uid := strings.TrimSpace(req.UserID); uid != "" {
+		q.Set("user_id", uid)
 	}
+	if req.FriendOfOwner != "" {
+		q.Set("friend_of_owner", req.FriendOfOwner)
+	}
+	u.RawQuery = q.Encode()
 
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
 	if err != nil {

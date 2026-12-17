@@ -13,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/buildsense-ai/catsco-artifacts/internal/auth"
 	"github.com/buildsense-ai/catsco-artifacts/internal/chathub"
@@ -35,16 +36,21 @@ type Config struct {
 	Git           *gitrepo.Manager
 	Grants        *grants.Service
 	DevInbox      *chathub.DevInboxClient
-	Domain        string // e.g. "localhost" or "catsco.ai" -> <slug>.artifact.<domain>
-	Scheme        string // "http" or "https"
-	PublicPort    string // optional public port (e.g. "18080"); derived from PublicBaseURL when omitted
-	PublicBaseURL string // optional base URL for control-plane / Git Smart HTTP URLs
+	Domain        string           // e.g. "localhost" or "catsco.ai" -> <slug>.artifact.<domain>
+	AppDomain     string           // optional independent Artifact domain suffix, e.g. "app.catsco.fun" -> <slug>.app.catsco.fun
+	Scheme        string           // "http" or "https"
+	PublicPort    string           // optional public port (e.g. "18080"); derived from PublicBaseURL when omitted
+	PublicBaseURL string           // optional base URL for control-plane / Git Smart HTTP URLs
+	HandoffSecret string           // shared HMAC secret for cross-domain handoff_code and catsco_app_session cookies
+	HandoffURL    string           // optional upstream handoff URL for unauthenticated browser visits to private/friends Artifacts
+	Now           func() time.Time // optional clock override for deterministic testing
 }
 
-// Server serves both the control-plane API and <slug>.artifact.<domain> subdomain traffic.
+// Server serves both the control-plane API and hosted Artifact subdomain traffic.
 type Server struct {
 	cfg             Config
 	grants          *grants.Service
+	handoff         *auth.HandoffCodec
 	subdomainSuffix string
 	publicPort      string
 	api             *http.ServeMux
@@ -55,9 +61,20 @@ func New(cfg Config) *Server {
 	if strings.TrimSpace(cfg.Domain) == "" {
 		cfg.Domain = "localhost"
 	}
-	cfg.Domain = strings.ToLower(strings.TrimPrefix(strings.TrimSpace(cfg.Domain), "."))
+	cfg.Domain = strings.ToLower(strings.Trim(strings.TrimSpace(cfg.Domain), "."))
+	cfg.AppDomain = strings.ToLower(strings.Trim(strings.TrimSpace(cfg.AppDomain), "."))
+	cfg.HandoffSecret = strings.TrimSpace(cfg.HandoffSecret)
+	cfg.HandoffURL = strings.TrimSpace(cfg.HandoffURL)
+	if cfg.Now == nil {
+		cfg.Now = time.Now
+	}
 	if strings.TrimSpace(cfg.Scheme) == "" {
 		cfg.Scheme = "https"
+	}
+
+	subdomainSuffix := ".artifact." + cfg.Domain
+	if cfg.AppDomain != "" {
+		subdomainSuffix = "." + cfg.AppDomain
 	}
 
 	publicPort := derivePublicPort(cfg.Scheme, cfg.PublicPort, cfg.PublicBaseURL)
@@ -86,7 +103,8 @@ func New(cfg Config) *Server {
 	s := &Server{
 		cfg:             cfg,
 		grants:          grantSvc,
-		subdomainSuffix: ".artifact." + cfg.Domain,
+		handoff:         auth.NewHandoffCodec(cfg.HandoffSecret, cfg.Now),
+		subdomainSuffix: subdomainSuffix,
 		publicPort:      publicPort,
 		api:             http.NewServeMux(),
 	}
@@ -113,6 +131,7 @@ func (s *Server) registerRoutes() {
 	s.registerGitAndReleaseRoutes()
 	s.registerActionRoutes()
 	s.registerGrantAndPlatformRoutes()
+	s.registerHandoffRoutes()
 	s.registerWebUIAndDevRoutes()
 }
 
@@ -167,10 +186,11 @@ func derivePublicPort(scheme, explicitPort, publicBaseURL string) string {
 }
 
 func (s *Server) artifactURL(slug string) string {
+	host := slug + s.subdomainSuffix
 	if s.publicPort != "" {
-		return fmt.Sprintf("%s://%s.artifact.%s:%s", s.cfg.Scheme, slug, s.cfg.Domain, s.publicPort)
+		return fmt.Sprintf("%s://%s:%s", s.cfg.Scheme, host, s.publicPort)
 	}
-	return fmt.Sprintf("%s://%s.artifact.%s", s.cfg.Scheme, slug, s.cfg.Domain)
+	return fmt.Sprintf("%s://%s", s.cfg.Scheme, host)
 }
 
 func (s *Server) decorateArtifact(r *http.Request, art contract.Artifact) contract.Artifact {
@@ -693,7 +713,12 @@ func (s *Server) serveArtifactSubdomain(w http.ResponseWriter, r *http.Request, 
 		}
 	}
 
-	ident, err := s.cfg.Auth.Verify(r.Context(), auth.ExtractVerifyRequest(r, art.OwnerID))
+	if r.Method == http.MethodGet && r.URL.Path == "/__catsco_auth" {
+		s.handleSubdomainHandoffAuth(w, r, art)
+		return
+	}
+
+	ident, usedAppSession, err := s.resolveSubdomainIdentity(r, art)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "auth_error", "failed to verify visitor identity")
 		return
@@ -701,8 +726,16 @@ func (s *Server) serveArtifactSubdomain(w http.ResponseWriter, r *http.Request, 
 
 	allowed, status, reason := evaluateAccess(art, ident)
 	if !allowed {
+		if s.shouldRedirectToHandoff(r, status) {
+			s.redirectToHandoff(w, r, art)
+			return
+		}
 		writeError(w, status, "access_denied", reason)
 		return
+	}
+
+	if usedAppSession {
+		_ = s.setAppSessionCookie(w, r, ident.UserID, ident.DisplayName, art.Slug)
 	}
 
 	if art.LiveReleaseID == "" {
@@ -732,7 +765,7 @@ func (s *Server) serveArtifactSubdomain(w http.ResponseWriter, r *http.Request, 
 
 func (s *Server) handleSubdomainDevLogin(w http.ResponseWriter, r *http.Request, dev *auth.DevVerifier) {
 	token := strings.TrimSpace(r.URL.Query().Get("token"))
-	next := sanitizeDevRedirectPath(r.URL.Query().Get("next"))
+	next := sanitizeRedirectPath(r.URL.Query().Get("next"))
 	if token == "" {
 		http.SetCookie(w, &http.Cookie{
 			Name:     auth.DevSessionCookieName,
@@ -760,14 +793,6 @@ func (s *Server) handleSubdomainDevLogin(w http.ResponseWriter, r *http.Request,
 		SameSite: http.SameSiteLaxMode,
 	})
 	http.Redirect(w, r, next, http.StatusFound)
-}
-
-func sanitizeDevRedirectPath(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || !strings.HasPrefix(trimmed, "/") || strings.HasPrefix(trimmed, "//") || strings.ContainsAny(trimmed, "\r\n\\") {
-		return "/"
-	}
-	return trimmed
 }
 
 func (s *Server) resolveDynamicEndpoint(ctx context.Context, art contract.Artifact, rel contract.Release) (string, error) {
