@@ -42,18 +42,19 @@ const (
 
 // ArtifactManifestResponse is the payload for GET /v1/apps/{id}/manifest.
 type ArtifactManifestResponse struct {
-	AppID       string       `json:"app_id"`
-	Slug        string       `json:"slug"`
-	Title       string       `json:"title"`
-	Description string       `json:"description,omitempty"`
-	URL         string       `json:"url,omitempty"`
-	Visibility  Visibility   `json:"visibility"`
-	Mode        HostingMode  `json:"mode"`
-	ReleaseID   string       `json:"release_id"`
-	Version     int          `json:"version"`
-	GuidePath   string       `json:"guide_path,omitempty"`
-	Guide       string       `json:"guide,omitempty"`
-	Actions     []ActionSpec `json:"actions"`
+	AppID            string                `json:"app_id"`
+	Slug             string                `json:"slug"`
+	Title            string                `json:"title"`
+	Description      string                `json:"description,omitempty"`
+	URL              string                `json:"url,omitempty"`
+	Visibility       Visibility            `json:"visibility"`
+	Mode             HostingMode           `json:"mode"`
+	ReleaseID        string                `json:"release_id"`
+	Version          int                   `json:"version"`
+	GuidePath        string                `json:"guide_path,omitempty"`
+	Guide            string                `json:"guide,omitempty"`
+	Actions          []ActionSpec          `json:"actions"`
+	SessionInjection *SessionInjectionHint `json:"session_injection,omitempty"`
 }
 
 // NormalizedMethod returns the uppercase HTTP method for the Action,
