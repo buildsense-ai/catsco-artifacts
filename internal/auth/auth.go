@@ -26,6 +26,7 @@ type Identity struct {
 type VerifyRequest struct {
 	BearerToken   string
 	CookieHeader  string
+	UserID        string // optional pre-authenticated user_id for friend-only lookup (app session cookie / PAT)
 	FriendOfOwner string
 }
 
@@ -126,6 +127,22 @@ func (d *DevVerifier) Verify(_ context.Context, req VerifyRequest) (Identity, er
 		token = parseCookieValue(req.CookieHeader, DevSessionCookieName)
 	}
 	if token == "" {
+		uid := strings.TrimSpace(req.UserID)
+		if uid != "" && req.FriendOfOwner != "" {
+			d.mu.RLock()
+			var isFriend bool
+			if req.FriendOfOwner == uid {
+				isFriend = true
+			} else if set, exists := d.friends[req.FriendOfOwner]; exists {
+				_, isFriend = set[uid]
+			}
+			d.mu.RUnlock()
+			return Identity{
+				Authenticated: true,
+				UserID:        uid,
+				IsFriend:      isFriend,
+			}, nil
+		}
 		return Identity{Authenticated: false}, nil
 	}
 

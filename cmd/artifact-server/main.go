@@ -30,6 +30,7 @@ func main() {
 	var (
 		addr            = flag.String("addr", envOrDefault("ARTIFACT_ADDR", ":8080"), "HTTP listen address")
 		domain          = flag.String("domain", envOrDefault("ARTIFACT_DOMAIN", "localhost"), "base domain for <slug>.artifact.<domain>")
+		appDomain       = flag.String("app-domain", envOrDefault("ARTIFACT_APP_DOMAIN", ""), "independent hosted Artifact domain suffix (e.g. app.catsco.fun -> <slug>.app.catsco.fun)")
 		scheme          = flag.String("scheme", envOrDefault("ARTIFACT_SCHEME", "http"), "public URL scheme (http or https)")
 		dataDir         = flag.String("data-dir", envOrDefault("ARTIFACT_DATA_DIR", "./data"), "data directory for SQLite DB and immutable Releases")
 		dbPath          = flag.String("db-path", envOrDefault("ARTIFACT_DB_PATH", ""), "SQLite database path (default: <data-dir>/catsco-artifacts.db)")
@@ -41,6 +42,8 @@ func main() {
 		grantKey        = flag.String("grant-key", envOrDefault("ARTIFACT_GRANT_KEY", ""), "AES-256-GCM encryption key material for Session Grants at rest")
 		platformSecret  = flag.String("platform-secret", envOrDefault("ARTIFACT_PLATFORM_SECRET", ""), "HMAC secret for per-Artifact PLATFORM_API_URL authentication")
 		publicBaseURL   = flag.String("public-base-url", envOrDefault("ARTIFACT_PUBLIC_BASE_URL", ""), "optional public base URL for control-plane and Git Smart HTTP URLs")
+		handoffSecret   = flag.String("handoff-secret", envOrDefault("ARTIFACT_HANDOFF_SECRET", ""), "shared HMAC secret for cross-domain handoff_code SSO and catsco_app_session cookies")
+		handoffURL      = flag.String("handoff-url", envOrDefault("ARTIFACT_HANDOFF_URL", ""), "optional main-site handoff URL for unauthenticated private/friends browser visits")
 		runtimeMode      = flag.String("runtime", envOrDefault("ARTIFACT_RUNTIME", "docker"), "dynamic Artifact runtime driver: docker or none")
 		dockerStorageOpt = flag.String("docker-storage-opt", envOrDefault("ARTIFACT_DOCKER_STORAGE_OPT", ""), "optional Docker --storage-opt size cap (e.g. 512m on xfs+pquota)")
 		dataQuotaBytes   = flag.Int64("data-quota-bytes", envInt64OrDefault("ARTIFACT_DATA_QUOTA_BYTES", 1<<30), "persistent /data volume quota per Artifact in bytes (default 1 GiB)")
@@ -173,9 +176,12 @@ func main() {
 		Grants:        grantSvc,
 		DevInbox:      devInbox,
 		Domain:        *domain,
+		AppDomain:     *appDomain,
 		Scheme:        *scheme,
 		PublicPort:    derivedPublicPort,
 		PublicBaseURL: *publicBaseURL,
+		HandoffSecret: *handoffSecret,
+		HandoffURL:    *handoffURL,
 	})
 
 	httpSrv := &http.Server{
@@ -197,7 +203,11 @@ func main() {
 	}
 
 	go func() {
-		log.Printf("artifact-server listening on %s (domain=*.artifact.%s, auth=%s, chathub=%s)", *addr, *domain, *authMode, *chathubMode)
+		appHostPattern := "*.artifact." + *domain
+		if strings.TrimSpace(*appDomain) != "" {
+			appHostPattern = "*." + strings.Trim(strings.TrimSpace(*appDomain), ".")
+		}
+		log.Printf("artifact-server listening on %s (apps=%s, auth=%s, chathub=%s)", *addr, appHostPattern, *authMode, *chathubMode)
 		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("http server failed: %v", err)
 		}

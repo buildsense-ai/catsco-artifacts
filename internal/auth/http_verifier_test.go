@@ -36,6 +36,15 @@ func TestHTTPVerifier(t *testing.T) {
 				})
 				return
 			}
+			if uid := r.URL.Query().Get("user_id"); uid != "" {
+				isFriend := uid == "user-bob" && r.URL.Query().Get("friend_of_owner") == "user-alice"
+				_ = json.NewEncoder(w).Encode(auth.Identity{
+					Authenticated: true,
+					UserID:        uid,
+					IsFriend:      isFriend,
+				})
+				return
+			}
 			w.WriteHeader(http.StatusUnauthorized)
 		}
 	}))
@@ -96,6 +105,19 @@ func TestHTTPVerifier(t *testing.T) {
 		_, err := v.Verify(context.Background(), auth.VerifyRequest{BearerToken: "broken"})
 		if err == nil {
 			t.Fatal("expected error on upstream 500")
+		}
+	})
+
+	t.Run("verifies friend-only lookup using pre-authenticated user_id", func(t *testing.T) {
+		id, err := v.Verify(context.Background(), auth.VerifyRequest{
+			UserID:        "user-bob",
+			FriendOfOwner: "user-alice",
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !id.Authenticated || id.UserID != "user-bob" || !id.IsFriend {
+			t.Fatalf("unexpected identity: %+v", id)
 		}
 	})
 }

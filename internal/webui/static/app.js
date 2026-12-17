@@ -366,13 +366,16 @@
     return state.devContext.accounts.find((a) => a.token === state.token) || null;
   }
 
-  function buildSubdomainOpenUrl(baseUrl) {
-    if (!baseUrl) return "";
+  function buildSubdomainOpenUrl(art) {
+    if (!art || !art.url) return "";
     if (state.devContext && state.devContext.auth_dev_mode) {
-      const clean = baseUrl.replace(/\/+$/, "");
+      const clean = art.url.replace(/\/+$/, "");
       return `${clean}/__catsco_dev_login?token=${encodeURIComponent(state.token || "")}`;
     }
-    return baseUrl;
+    if (art.id) {
+      return `/v1/apps/${encodeURIComponent(art.id)}/open`;
+    }
+    return art.url;
   }
 
   function applyStaticI18n() {
@@ -805,7 +808,7 @@
       : `<p class="muted">${escapeHtml(t("no_grant_for_art"))}</p>`;
 
     const acct = currentDevAccount();
-    const openUrl = buildSubdomainOpenUrl(art.url);
+    const openUrl = buildSubdomainOpenUrl(art);
     const openBtnLabel =
       state.devContext && state.devContext.auth_dev_mode
         ? (acct ? t("open_as_user", acct.display_name) : t("open_as_anon"))
