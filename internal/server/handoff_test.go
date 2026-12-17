@@ -288,7 +288,7 @@ func TestCrossDomainHandoffSSOAndSessionCookie(t *testing.T) {
 		if sessCookie.Domain != "" {
 			t.Fatalf("catsco_app_session must be host-only (per-subdomain), got Domain=%q", sessCookie.Domain)
 		}
-		if !sessCookie.HttpOnly || !sessCookie.Secure || sessCookie.SameSite != http.SameSiteLaxMode || sessCookie.Path != "/" {
+		if !sessCookie.HttpOnly || !sessCookie.Secure || sessCookie.SameSite != http.SameSiteNoneMode || !sessCookie.Partitioned || sessCookie.Path != "/" {
 			t.Fatalf("unexpected cookie attributes: %+v", sessCookie)
 		}
 		if sessCookie.MaxAge != 7*24*3600 {

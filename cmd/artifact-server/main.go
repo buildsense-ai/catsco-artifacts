@@ -172,12 +172,7 @@ func main() {
 		},
 	})
 
-	var derivedPublicPort string
-	if strings.TrimSpace(*publicBaseURL) == "" {
-		if _, port, err := net.SplitHostPort(strings.TrimSpace(*addr)); err == nil {
-			derivedPublicPort = port
-		}
-	}
+	derivedPublicPort := deriveListenPublicPort(*scheme, *publicBaseURL, *addr)
 
 	handler := server.New(server.Config{
 		Store:         st,
@@ -238,6 +233,24 @@ type startupConfig struct {
 	AppDomain     string
 	HandoffSecret string
 	HandoffURL    string
+}
+
+// deriveListenPublicPort inherits the local listen port ONLY for plain HTTP
+// local/dev deployments when --public-base-url is omitted. Under --scheme=https
+// the server always sits behind a TLS reverse proxy, so leaking an internal
+// listen port such as :8080 into https:// Artifact URLs would break links.
+func deriveListenPublicPort(scheme, publicBaseURL, listenAddr string) string {
+	if strings.TrimSpace(publicBaseURL) != "" {
+		return ""
+	}
+	if !strings.EqualFold(strings.TrimSpace(scheme), "http") {
+		return ""
+	}
+	_, port, err := net.SplitHostPort(strings.TrimSpace(listenAddr))
+	if err != nil {
+		return ""
+	}
+	return port
 }
 
 func validateStartupConfig(cfg startupConfig) error {

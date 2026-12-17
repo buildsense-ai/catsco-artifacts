@@ -81,3 +81,15 @@ func TestValidateStartupConfigHandoffSecret(t *testing.T) {
 		})
 	}
 }
+
+func TestDeriveListenPublicPort(t *testing.T) {
+	if got := deriveListenPublicPort("https", "", "10.0.0.11:8080"); got != "" {
+		t.Fatalf("https behind proxy must not leak listen port, got %q", got)
+	}
+	if got := deriveListenPublicPort("http", "", "127.0.0.1:18080"); got != "18080" {
+		t.Fatalf("http local dev should inherit listen port, got %q", got)
+	}
+	if got := deriveListenPublicPort("http", "http://localhost:9000", "127.0.0.1:18080"); got != "" {
+		t.Fatalf("explicit publicBaseURL should suppress listen port derivation, got %q", got)
+	}
+}

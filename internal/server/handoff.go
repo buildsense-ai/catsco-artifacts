@@ -85,15 +85,27 @@ func (s *Server) setAppSessionCookie(w http.ResponseWriter, r *http.Request, use
 	if err != nil {
 		return err
 	}
+	secure := isRequestHTTPS(r, s.cfg.Scheme)
+	sameSite := http.SameSiteLaxMode
+	partitioned := false
+	if secure {
+		// Embedded sidebars load *.app.catsco.fun inside a cross-site iframe
+		// from app.catsco.cc/.cn. SameSite=None + Secure + Partitioned (CHIPS)
+		// allows the per-subdomain session cookie inside the iframe without
+		// redirect loops even when third-party cookies are restricted.
+		sameSite = http.SameSiteNoneMode
+		partitioned = true
+	}
 	http.SetCookie(w, &http.Cookie{
-		Name:     auth.AppSessionCookieName,
-		Value:    val,
-		Path:     "/",
-		Expires:  exp,
-		MaxAge:   int(auth.AppSessionTTL.Seconds()),
-		HttpOnly: true,
-		Secure:   isRequestHTTPS(r, s.cfg.Scheme),
-		SameSite: http.SameSiteLaxMode,
+		Name:        auth.AppSessionCookieName,
+		Value:       val,
+		Path:        "/",
+		Expires:     exp,
+		MaxAge:      int(auth.AppSessionTTL.Seconds()),
+		HttpOnly:    true,
+		Secure:      secure,
+		SameSite:    sameSite,
+		Partitioned: partitioned,
 	})
 	return nil
 }
