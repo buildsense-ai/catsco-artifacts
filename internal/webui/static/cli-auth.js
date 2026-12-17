@@ -10,6 +10,7 @@
       local_dev: "本地开发模式",
       visitor_account: "Visitor 账号",
       signin_catscompany: "登录 CatsCompany",
+      signin_domain_note: "提示：app.catsco.cc 与 app.catsco.cn 的登录 Cookie 相互隔离。若已在另一域名登录，请切换到对应域名的控制台（artifacts.catsco.cc / artifacts.catsco.cn）或在当前域名登录 CatsCompany。",
       back_to_console: "返回控制台",
       heading: "授权 CLI / Agent 设备",
       subheading: "核对终端显示的验证码后点击批准，系统将为当前登录账号签发一个可独立撤销的 Personal API Key。",
@@ -41,6 +42,7 @@
       local_dev: "Local Dev",
       visitor_account: "Visitor account",
       signin_catscompany: "Sign in via CatsCompany",
+      signin_domain_note: "Note: Login cookies are isolated between app.catsco.cc and app.catsco.cn. If you signed in on the other domain, open the matching Control Plane (artifacts.catsco.cc / artifacts.catsco.cn) or sign in on this domain.",
       back_to_console: "Control Plane",
       heading: "Authorize CLI / Agent Device",
       subheading: "Confirm the code shown in your terminal and click Approve to mint an independently revocable Personal API Key for your account.",
@@ -74,6 +76,7 @@
     devContext: null,
     uiConfig: { sign_in_origin: "" },
     whoami: null,
+    whoamiLoaded: false,
     approvedResult: null,
   };
 
@@ -84,6 +87,7 @@
     devAccountControl: document.getElementById("dev-account-control"),
     accountSelect: document.getElementById("account-select"),
     catscompanySignInLink: document.getElementById("catscompany-signin-link"),
+    signinNotice: document.getElementById("signin-notice"),
     langZhBtn: document.getElementById("lang-zh-btn"),
     langEnBtn: document.getElementById("lang-en-btn"),
     identityBox: document.getElementById("auth-identity-box"),
@@ -136,17 +140,15 @@
       els.manualTokenBox.classList.remove("hidden");
       els.approveBtn.disabled = false;
     }
-    if (els.catscompanySignInLink) {
-      const show = UI.shouldShowSignInCTA({
-        authenticated,
-        devMode: Boolean(state.devContext && state.devContext.dev_mode),
-      });
-      els.catscompanySignInLink.href = UI.resolveSignInOrigin(
-        window.location.hostname,
-        state.uiConfig && state.uiConfig.sign_in_origin
-      );
-      els.catscompanySignInLink.classList.toggle("hidden", !show);
-    }
+    UI.applySignInCTA({
+      linkEl: els.catscompanySignInLink,
+      noticeEl: els.signinNotice,
+      authenticated,
+      devMode: Boolean(state.devContext && state.devContext.dev_mode),
+      whoamiLoaded: state.whoamiLoaded,
+      hostname: window.location.hostname,
+      configuredOrigin: state.uiConfig && state.uiConfig.sign_in_origin,
+    });
   }
 
   async function loadDevContext() {
@@ -171,6 +173,8 @@
       }
     } catch {
       state.whoami = null;
+    } finally {
+      state.whoamiLoaded = true;
     }
     renderIdentity();
   }

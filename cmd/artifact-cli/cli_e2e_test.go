@@ -1343,3 +1343,82 @@ func TestCLICallPreservesStructuredErrorFields(t *testing.T) {
 		t.Fatalf("expected text stderr to contain %q, got:\n%s", "Retry after: 30s", rateText.Stderr)
 	}
 }
+
+func TestCLIInspectSurfacesSessionInjection(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	t.Cleanup(upstream.Close)
+
+	driver := newStubRuntimeDriver(func(spec runtime.StartSpec) (runtime.Instance, error) {
+		return runtime.Instance{
+			ReleaseID: spec.ReleaseID,
+			Endpoint:  upstream.URL,
+			BuildLog:  "ok",
+		}, nil
+	})
+
+	env := newCLITestEnv(t, driver)
+	aliceEnv := map[string]string{
+		"ARTIFACT_SERVER_URL": env.srv.URL,
+		"ARTIFACT_TOKEN":      "alice-token",
+	}
+
+	// 1. Artifact WITH session_injection declared (enabled, default_mode, reason).
+	if res := env.runCLI(aliceEnv, "create", "remind-bot", "--title", "Remind Bot", "--visibility", "public"); res.ExitCode != 0 {
+		t.Fatalf("create remind-bot failed: %s", res.Stderr)
+	}
+	withDir := t.TempDir()
+	writeFiles(t, withDir, map[string]string{
+		"artifact.json": `{
+			"title": "Remind Bot",
+			"start": "node server.js",
+			"session_injection": {
+				"enabled": true,
+				"default_mode": "follow_active",
+				"reason": "Send scheduled reminders into your active chat"
+			}
+		}`,
+		"server.js": "// app",
+	})
+	if res := env.runCLI(aliceEnv, "deploy", "remind-bot", withDir); res.ExitCode != 0 {
+		t.Fatalf("deploy remind-bot failed: %s", res.Stderr)
+	}
+
+	inspText := env.runCLI(aliceEnv, "inspect", "remind-bot")
+	if inspText.ExitCode != 0 {
+		t.Fatalf("inspect remind-bot failed (exit=%d): stderr=%s", inspText.ExitCode, inspText.Stderr)
+	}
+	for _, want := range []string{
+		"session_injection",
+		"enabled:",
+		"true",
+		"default_mode:",
+		"follow_active",
+		"reason:",
+		"Send scheduled reminders into your active chat",
+	} {
+		if !strings.Contains(inspText.Stdout, want) {
+			t.Fatalf("expected plain inspect output to contain %q, got:\n%s", want, inspText.Stdout)
+		}
+	}
+
+	// 2. Artifact WITHOUT session_injection omits the block cleanly.
+	if res := env.runCLI(aliceEnv, "create", "plain-static", "--title", "Plain Static", "--visibility", "public"); res.ExitCode != 0 {
+		t.Fatalf("create plain-static failed: %s", res.Stderr)
+	}
+	withoutDir := t.TempDir()
+	writeFiles(t, withoutDir, map[string]string{
+		"index.html": "<h1>Hello</h1>",
+	})
+	if res := env.runCLI(aliceEnv, "deploy", "plain-static", withoutDir); res.ExitCode != 0 {
+		t.Fatalf("deploy plain-static failed: %s", res.Stderr)
+	}
+	plainInsp := env.runCLI(aliceEnv, "inspect", "plain-static")
+	if plainInsp.ExitCode != 0 {
+		t.Fatalf("inspect plain-static failed (exit=%d): stderr=%s", plainInsp.ExitCode, plainInsp.Stderr)
+	}
+	if strings.Contains(plainInsp.Stdout, "session_injection") {
+		t.Fatalf("expected plain inspect output to omit session_injection when undeclared, got:\n%s", plainInsp.Stdout)
+	}
+}

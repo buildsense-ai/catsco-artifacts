@@ -327,6 +327,7 @@
     devContext: null,
     uiConfig: { sign_in_origin: "" },
     whoami: null,
+    whoamiLoaded: false,
     token: UI.loadToken(),
     activeTab: "artifacts",
     filterMine: false,
@@ -473,21 +474,15 @@
   }
 
   function renderSignInCTA() {
-    const show = UI.shouldShowSignInCTA({
-      authenticated: isSignedIn(),
+    UI.applySignInCTA({
+      linkEl: els.catscompanySignInLink,
+      noticeEl: els.signinNotice,
+      authenticated: Boolean(state.whoami && state.whoami.authenticated),
       devMode: Boolean(state.devContext && state.devContext.dev_mode),
+      whoamiLoaded: state.whoamiLoaded,
+      hostname: window.location.hostname,
+      configuredOrigin: state.uiConfig && state.uiConfig.sign_in_origin,
     });
-    const signInOrigin = UI.resolveSignInOrigin(
-      window.location.hostname,
-      state.uiConfig && state.uiConfig.sign_in_origin
-    );
-    if (els.catscompanySignInLink) {
-      els.catscompanySignInLink.href = signInOrigin;
-      els.catscompanySignInLink.classList.toggle("hidden", !show);
-    }
-    if (els.signinNotice) {
-      els.signinNotice.classList.toggle("hidden", !show);
-    }
   }
 
   function renderVisitorSummary() {
@@ -497,7 +492,7 @@
       els.visitorSummary.textContent = t("visitor_user", acct.display_name, acct.user_id, friends);
     } else if (state.whoami && state.whoami.authenticated) {
       els.visitorSummary.textContent = t("visitor_user", state.whoami.display_name || state.whoami.user_id, state.whoami.user_id, "");
-    } else if (state.token) {
+    } else if (state.token && !state.whoamiLoaded) {
       els.visitorSummary.textContent = t("visitor_token");
     } else {
       els.visitorSummary.textContent = t("visitor_anon");
@@ -510,6 +505,8 @@
       state.whoami = await api("GET", "/v1/whoami");
     } catch {
       state.whoami = null;
+    } finally {
+      state.whoamiLoaded = true;
     }
     renderVisitorSummary();
   }

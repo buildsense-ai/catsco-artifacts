@@ -117,12 +117,8 @@ func (h *SessionInjectionHint) NormalizeAndValidate() error {
 		return nil
 	}
 	h.Reason = strings.TrimSpace(h.Reason)
-	mode := GrantMode(strings.TrimSpace(string(h.DefaultMode)))
-	if mode == "" {
-		h.DefaultMode = GrantModePinnedSession
-		return nil
-	}
-	if err := mode.Validate(); err != nil {
+	mode, err := NormalizeGrantMode(h.DefaultMode)
+	if err != nil {
 		return fmt.Errorf("invalid session_injection.default_mode: %w", err)
 	}
 	h.DefaultMode = mode
@@ -312,4 +308,10 @@ type ErrorResponse struct {
 	BuildLog          string `json:"build_log,omitempty"`
 	GrantURL          string `json:"grant_url,omitempty"`
 	RetryAfterSeconds int    `json:"retry_after_seconds,omitempty"`
+}
+
+// UIConfigResponse is the public, non-sensitive Control Plane UI configuration
+// served by GET /v1/ui/config.
+type UIConfigResponse struct {
+	SignInOrigin string `json:"sign_in_origin,omitempty"`
 }

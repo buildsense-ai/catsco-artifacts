@@ -551,9 +551,11 @@ func (s *SQLiteStore) UpsertSessionGrant(ctx context.Context, rec SessionGrantRe
 	if rec.Grant.Status == "" {
 		rec.Grant.Status = contract.GrantStatusActive
 	}
-	if rec.Grant.Mode == "" {
-		rec.Grant.Mode = contract.GrantModePinnedSession
+	mode, err := contract.NormalizeGrantMode(rec.Grant.Mode)
+	if err != nil {
+		return SessionGrantRecord{}, false, err
 	}
+	rec.Grant.Mode = mode
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -696,13 +698,12 @@ func (s *SQLiteStore) ListSessionGrants(ctx context.Context, filter GrantFilter)
 
 func (s *SQLiteStore) UpdateSessionGrant(ctx context.Context, rec SessionGrantRecord) (SessionGrantRecord, error) {
 	rec.Grant.UpdatedAt = time.Now().UTC()
-	if rec.Grant.Mode == "" {
-		rec.Grant.Mode = contract.GrantModePinnedSession
+	mode, err := contract.NormalizeGrantMode(rec.Grant.Mode)
+	if err != nil {
+		return SessionGrantRecord{}, err
 	}
-	var (
-		res sql.Result
-		err error
-	)
+	rec.Grant.Mode = mode
+	var res sql.Result
 	if rec.GrantToken != "" {
 		encToken, encErr := s.cipher.Encrypt(rec.GrantToken)
 		if encErr != nil {
@@ -924,11 +925,11 @@ func (s *SQLiteStore) scanSessionGrant(row rowScanner) (SessionGrantRecord, erro
 	}
 	rec.GrantToken = plainToken
 	rec.Grant.Status = contract.GrantStatus(status)
-	if strings.TrimSpace(mode) == "" {
-		rec.Grant.Mode = contract.GrantModePinnedSession
-	} else {
-		rec.Grant.Mode = contract.GrantMode(mode)
+	parsedMode, err := contract.NormalizeGrantMode(contract.GrantMode(mode))
+	if err != nil {
+		return SessionGrantRecord{}, fmt.Errorf("scan session grant: %w", err)
 	}
+	rec.Grant.Mode = parsedMode
 	rec.Grant.AllowCreateSession = allowCreate != 0
 	rec.Grant.CreatedAt, _ = time.Parse(time.RFC3339Nano, createdAt)
 	rec.Grant.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updatedAt)
