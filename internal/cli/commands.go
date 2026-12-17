@@ -30,7 +30,7 @@ func runCreate(ctx context.Context, args []string, opts *globalOptions, ioCfg IO
 	fs.StringVar(&visibility, "visibility", string(contract.VisibilityPrivate), "visibility: private, friends, or public")
 	fs.StringVar(&template, "template", "", "optional starter template: static, node, or python")
 
-	pos, err := parseInterspersedFlags(fs, args, ioCfg.Out)
+	pos, err := parseSubcommandFlags(fs, args, opts, ioCfg, true)
 	if err != nil {
 		return err
 	}
@@ -79,7 +79,7 @@ func runList(ctx context.Context, args []string, opts *globalOptions, ioCfg IO) 
 	fs.BoolVar(&mine, "mine", false, "list only Artifacts owned by the authenticated Visitor")
 	fs.StringVar(&visibility, "visibility", "", "filter by visibility: private, friends, or public")
 
-	pos, err := parseInterspersedFlags(fs, args, ioCfg.Out)
+	pos, err := parseSubcommandFlags(fs, args, opts, ioCfg, true)
 	if err != nil {
 		return err
 	}
@@ -150,7 +150,7 @@ func runDeploy(ctx context.Context, args []string, opts *globalOptions, ioCfg IO
 	fs.StringVar(&sourceDir, "dir", "", "local directory or archive path to deploy (default: .)")
 	fs.StringVar(&sourceDir, "path", "", "alias for --dir")
 
-	pos, err := parseInterspersedFlags(fs, args, ioCfg.Out)
+	pos, err := parseSubcommandFlags(fs, args, opts, ioCfg, true)
 	if err != nil {
 		return err
 	}
@@ -195,7 +195,7 @@ func runLogs(ctx context.Context, args []string, opts *globalOptions, ioCfg IO) 
 	var releaseID string
 	fs.StringVar(&releaseID, "release", "", "specific Release ID (defaults to latest Release and live runtime logs)")
 
-	pos, err := parseInterspersedFlags(fs, args, ioCfg.Out)
+	pos, err := parseSubcommandFlags(fs, args, opts, ioCfg, true)
 	if err != nil {
 		return err
 	}
@@ -311,7 +311,7 @@ func runRollback(ctx context.Context, args []string, opts *globalOptions, ioCfg 
 	var releaseID string
 	fs.StringVar(&releaseID, "release", "", "target healthy Release ID (defaults to previous healthy Release)")
 
-	pos, err := parseInterspersedFlags(fs, args, ioCfg.Out)
+	pos, err := parseSubcommandFlags(fs, args, opts, ioCfg, true)
 	if err != nil {
 		return err
 	}
@@ -347,7 +347,7 @@ func runFork(ctx context.Context, args []string, opts *globalOptions, ioCfg IO) 
 	fs.StringVar(&description, "description", "", "optional description for the forked Artifact")
 	fs.StringVar(&visibility, "visibility", "", "optional visibility: private, friends, or public")
 
-	pos, err := parseInterspersedFlags(fs, args, ioCfg.Out)
+	pos, err := parseSubcommandFlags(fs, args, opts, ioCfg, true)
 	if err != nil {
 		return err
 	}
@@ -385,7 +385,7 @@ func runFork(ctx context.Context, args []string, opts *globalOptions, ioCfg IO) 
 func runInspect(ctx context.Context, args []string, opts *globalOptions, ioCfg IO) error {
 	fs := newSubcommandFlagSet("inspect", opts)
 
-	pos, err := parseInterspersedFlags(fs, args, ioCfg.Out)
+	pos, err := parseSubcommandFlags(fs, args, opts, ioCfg, true)
 	if err != nil {
 		return err
 	}
@@ -513,7 +513,7 @@ func runCall(ctx context.Context, args []string, opts *globalOptions, ioCfg IO) 
 	fs.StringVar(&idempotencyKey, "idempotency-key", "", "optional Idempotency-Key header")
 	fs.Var(&queries, "query", "query parameter key=value (repeatable)")
 
-	pos, err := parseInterspersedFlags(fs, args, ioCfg.Out)
+	pos, err := parseSubcommandFlags(fs, args, opts, ioCfg, true)
 	if err != nil {
 		return err
 	}

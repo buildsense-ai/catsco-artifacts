@@ -9,6 +9,14 @@ Build and operate **Artifact**s on `catsco-artifacts` using canonical domain ter
 
 ## Workflow
 
+0. **Verify authentication first (`whoami` → `login`).**
+   - Always run `artifact-cli whoami` before creating, deploying, inspecting, or calling **Artifact**s.
+   - If `whoami` reports unauthenticated (HTTP 401 / not logged in):
+     1. Run `artifact-cli login --server https://artifacts.catsco.cc --label "<harness-name>"` (omit `--server` if `ARTIFACT_SERVER_URL` / `ARTIFACT_SERVER` or local config is already set).
+     2. Immediately forward the printed `verification_url` (for example `https://artifacts.catsco.cc/cli-auth?code=XXXX-XXXX`) and `user_code` to the user so they can click **Approve** in their signed-in browser while `artifact-cli login` polls.
+     3. Wait for `artifact-cli login` to finish and persist credentials to `~/.config/catsco-artifacts/config.json` (mode `0600`), then proceed.
+   - For headless/CI environments with an existing Personal API Key (PAT), run `artifact-cli login --server https://artifacts.catsco.cc --token <pat>` or export `ARTIFACT_TOKEN`.
+   - *Done when*: `artifact-cli whoami` prints the authenticated **Visitor** ID and active Control Plane server.
 1. **Choose hosting mode and start from a template.**
    - Pure client-side UI (no backend state, no **Action**s): copy `templates/static`.
    - Backend API, persistent `/data`, declared **Action**s, schedules, or Agent injection: copy `templates/node` (Node.js) or `templates/python` (Python 3).
@@ -19,11 +27,28 @@ Build and operate **Artifact**s on `catsco-artifacts` using canonical domain ter
    - *Done when*: every declared **Action** path exists, healthcheck returns HTTP 200, and personal reads/writes reject missing `X-Catsco-User-Id` with HTTP 401.
 3. **Create and deploy a Release.**
    - Create the **Artifact** (`artifact-cli create <slug> --title "..." --visibility private|friends|public`), then publish with `artifact-cli deploy <artifact-id> .` (or `git push` to the **Artifact**'s `git_url`).
-   - *Done when*: the command returns a promoted `live` **Release** ID and subdomain URL (`<slug>.artifact.<domain>`).
+   - Share the hosted **Artifact** URL (`https://<slug>.app.catsco.fun`) with the user.
+   - *Done when*: the command returns a promoted `live` **Release** ID and hosted **Artifact** URL (`https://<slug>.app.catsco.fun`, or `<slug>.artifact.<domain>` in legacy `--domain` mode).
 4. **Verify live behavior and self-diagnose failures.**
    - Run `artifact-cli inspect <artifact-id>` to confirm declared **Action**s and `/SKILL.md` load cleanly; exercise **Action**s with `artifact-cli call`.
    - If a **Release** fails validation or healthcheck, the previous live **Release** stays online; run `artifact-cli logs <artifact-id>` to read build/startup output, fix the issue, and redeploy (or run `artifact-cli rollback <artifact-id>`).
    - *Done when*: `inspect` matches expected **Action**s and live calls succeed with isolated **Visitor** state.
+
+---
+
+## Domain Roles & Multi-Device PAT Portability
+
+- **Control Plane (`https://artifacts.catsco.cc` and `https://artifacts.catsco.cn`)**:
+  - Hosts the Control Plane API (`/v1/*`), embedded Git host, Management UI, API Keys management, and browser Device Flow approval page (`/cli-auth`).
+  - Both `.cc` and `.cn` share the exact same backend database and authentication seam; point `artifact-cli --server` at the Control Plane URL (e.g. `https://artifacts.catsco.cc`).
+- **Hosted Artifact Domain (`https://<slug>.app.catsco.fun`)**:
+  - Dedicated registered domain serving live user **Artifact** web traffic, physically isolated from the Control Plane and main sites at the browser eTLD+1 boundary with per-subdomain `HttpOnly` session cookies.
+  - Always share the permanent `https://<slug>.app.catsco.fun` URL with users (never share Control Plane `/v1/apps/...` URLs as the user-facing **Artifact** link).
+- **Multi-Device Personal API Keys (PATs) & Cross-Harness Portability**:
+  - **Artifact** ownership belongs to the authenticated user account—never to a single device, machine, or Coding Harness.
+  - Each Harness (cloud `XiaoBa`, desktop Claude Code, home `dsh`, `pi`, Codex) should authenticate with its own named PAT via `artifact-cli login --label "<harness-name>"` (or create one in the Control Plane **API Keys** UI).
+  - Any Harness authenticated under the same user account can `list`, `git clone`/`git push`, `deploy`, `logs`, `rollback`, `inspect`, and `call` the user's **Artifact**s seamlessly.
+  - Revoking one device key (`artifact-cli logout --revoke` or revoking in the Control Plane **API Keys** UI) immediately invalidates only that device's PAT without disrupting other Harnesses.
 
 ---
 
@@ -152,9 +177,15 @@ Always supply an `idempotency_key` so retries deduplicate cleanly. Handle platfo
 
 ## `artifact-cli` Workflows & Starter Templates
 
-Set `ARTIFACT_SERVER_URL` (default `http://localhost:8080`) and `ARTIFACT_TOKEN` (or pass `--server`, `--token`, `--json` on any command). Commands accepting `<artifact-id-or-slug>` resolve either the Artifact ID (`art_...`) or its slug.
+`artifact-cli` resolves credentials in order of precedence: explicit CLI flags (`--server`, `--token`) > environment variables (`ARTIFACT_SERVER_URL` / `ARTIFACT_SERVER`, `ARTIFACT_TOKEN`) > saved local config (`~/.config/catsco-artifacts/config.json`, or `$XDG_CONFIG_HOME/catsco-artifacts/config.json`, or `--config <path>`). Pass `--json` on any command for machine-readable output. Commands accepting `<artifact-id-or-slug>` resolve either the Artifact ID (`art_...`) or its slug.
 
 ```bash
+# Authentication (first run & multi-device PAT management)
+artifact-cli whoami
+artifact-cli login --server https://artifacts.catsco.cc --label "my-harness"
+artifact-cli login --server https://artifacts.catsco.cc --token <pat>   # headless / CI
+artifact-cli logout [--revoke]
+
 # Dev / Ops lifecycle
 artifact-cli create my-notes --title "My Notes" --visibility private
 artifact-cli deploy <artifact-id-or-slug> ./templates/node
