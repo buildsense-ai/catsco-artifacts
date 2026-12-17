@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"strings"
@@ -16,15 +17,15 @@ import (
 const authLoginHint = "Run 'artifact-cli login' to authenticate (or pass --token / set ARTIFACT_TOKEN)."
 
 type loginCLIOutput struct {
-	Authenticated bool   `json:"authenticated"`
-	Server        string `json:"server"`
-	UserID        string `json:"user_id,omitempty"`
-	DisplayName   string `json:"display_name,omitempty"`
-	AuthMethod    string `json:"auth_method,omitempty"`
-	TokenID       string `json:"token_id,omitempty"`
-	TokenPrefix   string `json:"token_prefix,omitempty"`
-	Label         string `json:"label,omitempty"`
-	ConfigPath    string `json:"config_path"`
+	Authenticated bool                `json:"authenticated"`
+	Server        string              `json:"server"`
+	UserID        string              `json:"user_id,omitempty"`
+	DisplayName   string              `json:"display_name,omitempty"`
+	AuthMethod    contract.AuthMethod `json:"auth_method,omitempty"`
+	TokenID       string              `json:"token_id,omitempty"`
+	TokenPrefix   string              `json:"token_prefix,omitempty"`
+	Label         string              `json:"label,omitempty"`
+	ConfigPath    string              `json:"config_path"`
 }
 
 type devicePromptEvent struct {
@@ -36,13 +37,8 @@ type devicePromptEvent struct {
 }
 
 type whoAmICLIOutput struct {
-	Authenticated bool   `json:"authenticated"`
-	Server        string `json:"server"`
-	UserID        string `json:"user_id,omitempty"`
-	DisplayName   string `json:"display_name,omitempty"`
-	AuthMethod    string `json:"auth_method,omitempty"`
-	TokenID       string `json:"token_id,omitempty"`
-	TokenLabel    string `json:"token_label,omitempty"`
+	contract.WhoAmIResponse
+	Server string `json:"server"`
 }
 
 type logoutCLIOutput struct {
@@ -100,32 +96,14 @@ func runLogin(ctx context.Context, args []string, opts *globalOptions, ioCfg IO)
 		if finalLabel == "" {
 			finalLabel = strings.TrimSpace(label)
 		}
-		saved := LocalConfig{
+		return saveAndEmitLogin(cfgPath, opts, ioCfg, LocalConfig{
 			Server:      strings.TrimRight(strings.TrimSpace(opts.serverURL), "/"),
 			Token:       token,
 			UserID:      whoami.UserID,
 			DisplayName: whoami.DisplayName,
 			TokenID:     whoami.TokenID,
 			Label:       finalLabel,
-		}
-		if err := saveLocalConfig(cfgPath, saved); err != nil {
-			return err
-		}
-		out := loginCLIOutput{
-			Authenticated: true,
-			Server:        saved.Server,
-			UserID:        saved.UserID,
-			DisplayName:   saved.DisplayName,
-			AuthMethod:    whoami.AuthMethod,
-			TokenID:       saved.TokenID,
-			Label:         saved.Label,
-			ConfigPath:    cfgPath,
-		}
-		if opts.jsonOut {
-			return writeJSONOut(ioCfg.Out, out)
-		}
-		printLoginSuccessText(ioCfg.Out, out)
-		return nil
+		}, whoami.AuthMethod, "")
 	}
 
 	// Interactive Device Flow mode.
@@ -210,33 +188,14 @@ func runLogin(ctx context.Context, args []string, opts *globalOptions, ioCfg IO)
 			if finalLabel == "" {
 				finalLabel = reqLabel
 			}
-			saved := LocalConfig{
+			return saveAndEmitLogin(cfgPath, opts, ioCfg, LocalConfig{
 				Server:      strings.TrimRight(strings.TrimSpace(opts.serverURL), "/"),
 				Token:       pollResp.Token,
 				UserID:      pollResp.UserID,
 				DisplayName: pollResp.DisplayName,
 				TokenID:     pollResp.TokenID,
 				Label:       finalLabel,
-			}
-			if err := saveLocalConfig(cfgPath, saved); err != nil {
-				return err
-			}
-			out := loginCLIOutput{
-				Authenticated: true,
-				Server:        saved.Server,
-				UserID:        saved.UserID,
-				DisplayName:   saved.DisplayName,
-				AuthMethod:    "pat",
-				TokenID:       saved.TokenID,
-				TokenPrefix:   pollResp.TokenPrefix,
-				Label:         saved.Label,
-				ConfigPath:    cfgPath,
-			}
-			if opts.jsonOut {
-				return writeJSONOut(ioCfg.Out, out)
-			}
-			printLoginSuccessText(ioCfg.Out, out)
-			return nil
+			}, contract.AuthMethodPAT, pollResp.TokenPrefix)
 		case contract.DeviceCodeStatusExpired:
 			return errors.New("device authorization expired; run 'artifact-cli login' to try again")
 		default:
@@ -245,7 +204,40 @@ func runLogin(ctx context.Context, args []string, opts *globalOptions, ioCfg IO)
 	}
 }
 
-func printLoginSuccessText(w interface{ Write([]byte) (int, error) }, out loginCLIOutput) {
+func saveAndEmitLogin(cfgPath string, opts *globalOptions, ioCfg IO, saved LocalConfig, authMethod contract.AuthMethod, tokenPrefix string) error {
+	if err := saveLocalConfig(cfgPath, saved); err != nil {
+		return err
+	}
+	out := loginCLIOutput{
+		Authenticated: true,
+		Server:        saved.Server,
+		UserID:        saved.UserID,
+		DisplayName:   saved.DisplayName,
+		AuthMethod:    authMethod,
+		TokenID:       saved.TokenID,
+		TokenPrefix:   tokenPrefix,
+		Label:         saved.Label,
+		ConfigPath:    cfgPath,
+	}
+	if opts.jsonOut {
+		return writeJSONOut(ioCfg.Out, out)
+	}
+	printLoginSuccessText(ioCfg.Out, out)
+	return nil
+}
+
+func formatTokenDisplay(label, tokenID string) string {
+	switch {
+	case label != "" && tokenID != "":
+		return fmt.Sprintf("%s (%s)", label, tokenID)
+	case label != "":
+		return label
+	default:
+		return tokenID
+	}
+}
+
+func printLoginSuccessText(w io.Writer, out loginCLIOutput) {
 	if out.DisplayName != "" && out.UserID != "" {
 		fmt.Fprintf(w, "Logged in as %s (%s)\n", out.DisplayName, out.UserID)
 	} else if out.UserID != "" {
@@ -254,12 +246,8 @@ func printLoginSuccessText(w interface{ Write([]byte) (int, error) }, out loginC
 		fmt.Fprintln(w, "Logged in")
 	}
 	fmt.Fprintf(w, "Server: %s\n", out.Server)
-	if out.Label != "" && out.TokenID != "" {
-		fmt.Fprintf(w, "Token:  %s (%s)\n", out.Label, out.TokenID)
-	} else if out.Label != "" {
-		fmt.Fprintf(w, "Token:  %s\n", out.Label)
-	} else if out.TokenID != "" {
-		fmt.Fprintf(w, "Token:  %s\n", out.TokenID)
+	if tok := formatTokenDisplay(out.Label, out.TokenID); tok != "" {
+		fmt.Fprintf(w, "Token:  %s\n", tok)
 	}
 	fmt.Fprintf(w, "Config: %s\n", out.ConfigPath)
 }
@@ -290,13 +278,8 @@ func runWhoAmI(ctx context.Context, args []string, opts *globalOptions, ioCfg IO
 	}
 
 	out := whoAmICLIOutput{
-		Authenticated: resp.Authenticated,
-		Server:        strings.TrimRight(strings.TrimSpace(opts.serverURL), "/"),
-		UserID:        resp.UserID,
-		DisplayName:   resp.DisplayName,
-		AuthMethod:    resp.AuthMethod,
-		TokenID:       resp.TokenID,
-		TokenLabel:    resp.TokenLabel,
+		WhoAmIResponse: resp,
+		Server:         strings.TrimRight(strings.TrimSpace(opts.serverURL), "/"),
 	}
 	if opts.jsonOut {
 		return writeJSONOut(ioCfg.Out, out)
@@ -310,12 +293,8 @@ func runWhoAmI(ctx context.Context, args []string, opts *globalOptions, ioCfg IO
 	if out.AuthMethod != "" {
 		fmt.Fprintf(ioCfg.Out, "AuthMethod:  %s\n", out.AuthMethod)
 	}
-	if out.TokenLabel != "" && out.TokenID != "" {
-		fmt.Fprintf(ioCfg.Out, "Token:       %s (%s)\n", out.TokenLabel, out.TokenID)
-	} else if out.TokenLabel != "" {
-		fmt.Fprintf(ioCfg.Out, "Token:       %s\n", out.TokenLabel)
-	} else if out.TokenID != "" {
-		fmt.Fprintf(ioCfg.Out, "Token:       %s\n", out.TokenID)
+	if tok := formatTokenDisplay(out.TokenLabel, out.TokenID); tok != "" {
+		fmt.Fprintf(ioCfg.Out, "Token:       %s\n", tok)
 	}
 	return nil
 }
@@ -345,11 +324,11 @@ func runLogout(ctx context.Context, args []string, opts *globalOptions, ioCfg IO
 	revokedTokenID := ""
 	if revoke {
 		effectiveToken := strings.TrimSpace(opts.token)
-		if effectiveToken == "" {
+		if effectiveToken == "" && serversMatch(opts.serverURL, savedCfg.Server) {
 			effectiveToken = strings.TrimSpace(savedCfg.Token)
 		}
 		tokenID := ""
-		if savedCfg.Token != "" && effectiveToken == strings.TrimSpace(savedCfg.Token) {
+		if savedCfg.Token != "" && effectiveToken == strings.TrimSpace(savedCfg.Token) && serversMatch(opts.serverURL, savedCfg.Server) {
 			tokenID = strings.TrimSpace(savedCfg.TokenID)
 		}
 		if effectiveToken != "" {

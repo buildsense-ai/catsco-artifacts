@@ -11,9 +11,17 @@ import (
 )
 
 func TestHTTPVerifier(t *testing.T) {
-	var upstreamCalls int
+	var (
+		upstreamCalls      int
+		lastInternalSecret string
+	)
 	authSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		upstreamCalls++
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		lastInternalSecret = r.Header.Get("X-Internal-Secret")
 		switch r.Header.Get("Authorization") {
 		case "Bearer valid-bob":
 			isFriend := r.URL.Query().Get("friend_of_owner") == "user-alice"
@@ -129,6 +137,28 @@ func TestHTTPVerifier(t *testing.T) {
 		}
 		if carolFriend.IsFriend {
 			t.Fatalf("expected carol NOT to be friend of alice, got %+v", carolFriend)
+		}
+		if lastInternalSecret != "" {
+			t.Fatalf("expected empty X-Internal-Secret when InternalSecret is unset, got %q", lastInternalSecret)
+		}
+	})
+
+	t.Run("sends X-Internal-Secret header when InternalSecret is configured", func(t *testing.T) {
+		vSecret := auth.NewHTTPVerifier(authSrv.URL, authSrv.Client())
+		vSecret.InternalSecret = "top-secret-internal-key"
+
+		id, err := vSecret.Verify(context.Background(), auth.VerifyRequest{
+			UserID:        "user-bob",
+			FriendOfOwner: "user-alice",
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !id.Authenticated || !id.IsFriend {
+			t.Fatalf("expected authenticated friend, got %+v", id)
+		}
+		if lastInternalSecret != "top-secret-internal-key" {
+			t.Fatalf("X-Internal-Secret = %q, want %q", lastInternalSecret, "top-secret-internal-key")
 		}
 	})
 }

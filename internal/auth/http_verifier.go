@@ -11,10 +11,11 @@ import (
 )
 
 // HTTPVerifier delegates token and cookie verification to an upstream platform
-// auth endpoint over HTTP.
+// auth endpoint over HTTP (POST /internal/auth/verify).
 type HTTPVerifier struct {
-	endpoint string
-	client   *http.Client
+	endpoint       string
+	client         *http.Client
+	InternalSecret string
 }
 
 // NewHTTPVerifier creates an HTTPVerifier targeting endpoint. If client is nil,
@@ -51,9 +52,12 @@ func (h *HTTPVerifier) Verify(ctx context.Context, req VerifyRequest) (Identity,
 	}
 	u.RawQuery = q.Encode()
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), nil)
 	if err != nil {
 		return Identity{}, fmt.Errorf("create auth request: %w", err)
+	}
+	if secret := strings.TrimSpace(h.InternalSecret); secret != "" {
+		httpReq.Header.Set("X-Internal-Secret", secret)
 	}
 	if req.BearerToken != "" {
 		httpReq.Header.Set("Authorization", "Bearer "+req.BearerToken)

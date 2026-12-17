@@ -625,3 +625,70 @@ func TestCLIMultiDevicePATPortability(t *testing.T) {
 			inspectB.ExitCode, inspectB.Stdout, inspectB.Stderr)
 	}
 }
+
+func TestCLINeverLeaksSavedPATToDifferentServer(t *testing.T) {
+	env := newCLITestEnv(t, nil)
+
+	// 1. Log in to server A as Alice.
+	loginRes, _, _ := env.runInteractiveLogin(nil, "alice-token", "login", "--server", env.srv.URL, "--label", "server-a-device")
+	if loginRes.ExitCode != 0 {
+		t.Fatalf("login to server A failed: stdout=%s stderr=%s", loginRes.Stdout, loginRes.Stderr)
+	}
+
+	// 2. Stand up an unrelated server B that records any Authorization header received.
+	var receivedAuthHeaders []string
+	var serverBHits int
+	serverB := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		serverBHits++
+		if authHdr := r.Header.Get("Authorization"); authHdr != "" {
+			receivedAuthHeaders = append(receivedAuthHeaders, r.Method+" "+r.URL.Path+": "+authHdr)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/apps":
+			_, _ = w.Write([]byte(`{"artifacts":[]}`))
+		default:
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"unauthorized","code":"unauthorized"}`))
+		}
+	}))
+	t.Cleanup(serverB.Close)
+
+	// 3. Targeting server B with whoami must fail locally without sending server A's PAT.
+	whoB := env.runCLI(nil, "--server", serverB.URL, "whoami", "--json")
+	if whoB.ExitCode == 0 {
+		t.Fatalf("expected whoami against server B to fail without credentials, got stdout=%s", whoB.Stdout)
+	}
+	if len(receivedAuthHeaders) > 0 {
+		t.Fatalf("saved PAT for server A leaked to server B on whoami: %v", receivedAuthHeaders)
+	}
+
+	// 4. Targeting server B with list hits server B anonymously with NO Authorization header.
+	listB := env.runCLI(nil, "--server", serverB.URL, "list", "--json")
+	if listB.ExitCode != 0 {
+		t.Fatalf("expected anonymous list against server B to succeed, got exit=%d stderr=%s", listB.ExitCode, listB.Stderr)
+	}
+	if serverBHits == 0 {
+		t.Fatal("expected list command to contact server B")
+	}
+	if len(receivedAuthHeaders) > 0 {
+		t.Fatalf("saved PAT for server A leaked to server B on list: %v", receivedAuthHeaders)
+	}
+
+	// 5. Targeting server A with equivalent normalized URL (uppercase scheme + trailing slash) still loads saved PAT.
+	normalizedA := strings.ToUpper(env.srv.URL) + "/"
+	whoA := env.runCLI(nil, "--server", normalizedA, "whoami", "--json")
+	if whoA.ExitCode != 0 || !strings.Contains(whoA.Stdout, `"user_alice"`) {
+		t.Fatalf("expected normalized server A URL %q to still load saved PAT, got exit=%d stdout=%s stderr=%s",
+			normalizedA, whoA.ExitCode, whoA.Stdout, whoA.Stderr)
+	}
+
+	// 6. logout --revoke against server B must NOT leak server A's PAT to server B either.
+	logoutB := env.runCLI(nil, "--server", serverB.URL, "logout", "--revoke", "--json")
+	if logoutB.ExitCode != 0 {
+		t.Fatalf("logout --revoke against server B failed: stderr=%s", logoutB.Stderr)
+	}
+	if len(receivedAuthHeaders) > 0 {
+		t.Fatalf("saved PAT for server A leaked to server B on logout --revoke: %v", receivedAuthHeaders)
+	}
+}

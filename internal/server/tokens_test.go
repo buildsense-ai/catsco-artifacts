@@ -66,7 +66,7 @@ func TestPATLifecycleWhoAmIAndRevocationIsolation(t *testing.T) {
 		t.Fatalf("GET /v1/whoami with PAT = %d, want 200", whoResp.StatusCode)
 	}
 	who := decodeJSON[contract.WhoAmIResponse](t, whoResp)
-	if !who.Authenticated || who.UserID != "user-alice" || who.DisplayName != "Alice" || who.AuthMethod != "pat" || who.TokenID != pat1.ID || who.TokenLabel != "MacBook Pro" {
+	if !who.Authenticated || who.UserID != "user-alice" || who.DisplayName != "Alice" || who.AuthMethod != contract.AuthMethodPAT || who.TokenID != pat1.ID || who.TokenLabel != "MacBook Pro" {
 		t.Fatalf("unexpected whoami response: %+v", who)
 	}
 
@@ -580,6 +580,103 @@ func TestDeviceFlowEndToEndAndReplayRejection(t *testing.T) {
 	}
 }
 
+func TestDeviceStartPrefersRequestHostOverPublicBaseURL(t *testing.T) {
+	dataDir := t.TempDir()
+	st, err := store.OpenSQLite(filepath.Join(dataDir, "dual-host-device.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	srvHandler := server.New(server.Config{
+		Store:         st,
+		Auth:          auth.NewDevVerifier(),
+		Domain:        "catsco.cc",
+		AppDomain:     "app.catsco.fun",
+		Scheme:        "https",
+		PublicBaseURL: "https://artifacts.catsco.cc",
+		HandoffSecret: "test-secret",
+	})
+
+	startOnHost := func(host string) contract.DeviceStartResponse {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/v1/auth/device/start", strings.NewReader(`{"label":"Dual Host CLI"}`))
+		req.Host = host
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srvHandler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /v1/auth/device/start (Host=%q) = %d: %s", host, rec.Code, rec.Body.String())
+		}
+		var out contract.DeviceStartResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode start response: %v", err)
+		}
+		return out
+	}
+
+	cnResp := startOnHost("artifacts.catsco.cn")
+	wantCNPrefix := "https://artifacts.catsco.cn/cli-auth?code="
+	if !strings.HasPrefix(cnResp.VerificationURL, wantCNPrefix) {
+		t.Fatalf(".cn verification_url = %q, want prefix %q", cnResp.VerificationURL, wantCNPrefix)
+	}
+
+	ccResp := startOnHost("artifacts.catsco.cc")
+	wantCCPrefix := "https://artifacts.catsco.cc/cli-auth?code="
+	if !strings.HasPrefix(ccResp.VerificationURL, wantCCPrefix) {
+		t.Fatalf(".cc verification_url = %q, want prefix %q", ccResp.VerificationURL, wantCCPrefix)
+	}
+
+	fallbackResp := startOnHost("")
+	if !strings.HasPrefix(fallbackResp.VerificationURL, wantCCPrefix) {
+		t.Fatalf("empty Host fallback verification_url = %q, want prefix %q", fallbackResp.VerificationURL, wantCCPrefix)
+	}
+}
+
+func TestDeviceApproveRejectsPAT(t *testing.T) {
+	h := newTestHarness(t, nil)
+
+	pat := decodeJSON[contract.CreateTokenResponse](t, h.doJSON(http.MethodPost, "/v1/tokens", "alice-token", contract.CreateTokenRequest{
+		Label: "Existing CLI PAT",
+	}))
+	started := decodeJSON[contract.DeviceStartResponse](t, h.doJSON(http.MethodPost, "/v1/auth/device/start", "", contract.DeviceStartRequest{
+		Label: "Second CLI",
+	}))
+
+	// Attempting to approve a Device Flow code with a PAT MUST be rejected with 403 pat_cannot_approve_device.
+	patApproveResp := h.doJSON(http.MethodPost, "/v1/auth/device/approve", pat.Token, contract.DeviceApproveRequest{
+		UserCode: started.UserCode,
+	})
+	if patApproveResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("PAT approve status = %d, want 403: %s", patApproveResp.StatusCode, readBody(t, patApproveResp))
+	}
+	errPayload := decodeJSON[contract.ErrorResponse](t, patApproveResp)
+	if errPayload.Code != "pat_cannot_approve_device" {
+		t.Fatalf("PAT approve error code = %q, want %q", errPayload.Code, "pat_cannot_approve_device")
+	}
+
+	// Device code remains pending after rejected PAT attempt, and interactive browser session still approves it.
+	pollPending := decodeJSON[contract.DevicePollResponse](t, h.doJSON(http.MethodPost, "/v1/auth/device/poll", "", contract.DevicePollRequest{
+		DeviceCode: started.DeviceCode,
+	}))
+	if pollPending.Status != contract.DeviceCodeStatusPending {
+		t.Fatalf("expected pending status after rejected PAT approve, got %+v", pollPending)
+	}
+
+	approveBody, _ := json.Marshal(contract.DeviceApproveRequest{UserCode: started.UserCode})
+	cookieReq, _ := http.NewRequest(http.MethodPost, h.srv.URL+"/v1/auth/device/approve", strings.NewReader(string(approveBody)))
+	cookieReq.Header.Set("Content-Type", "application/json")
+	cookieReq.Header.Set("Cookie", "catsco_session=alice-token")
+	cookieResp, err := h.client.Do(cookieReq)
+	if err != nil {
+		t.Fatalf("cookie approve: %v", err)
+	}
+	defer cookieResp.Body.Close()
+	if cookieResp.StatusCode != http.StatusOK {
+		t.Fatalf("cookie session approve after rejected PAT = %d, want 200", cookieResp.StatusCode)
+	}
+}
+
 func TestAPIKeysUIAndCLIAuthPageServing(t *testing.T) {
 	h := newTestHarness(t, nil)
 
@@ -592,10 +689,19 @@ func TestAPIKeysUIAndCLIAuthPageServing(t *testing.T) {
 	if indexResp.StatusCode != http.StatusOK {
 		t.Fatalf("GET / status = %d, want 200", indexResp.StatusCode)
 	}
-	for _, want := range []string{`data-tab="tokens"`, `id="view-tokens"`, `id="create-token-form"`, `id="tokens-list"`} {
+	for _, want := range []string{`data-tab="tokens"`, `id="view-tokens"`, `id="create-token-form"`, `id="tokens-list"`, `/ui/common.js`} {
 		if !strings.Contains(indexHTML, want) {
 			t.Fatalf("GET / missing API Keys UI marker %q", want)
 		}
+	}
+
+	commonJSResp, err := h.client.Get(h.srv.URL + "/ui/common.js")
+	if err != nil {
+		t.Fatalf("GET /ui/common.js: %v", err)
+	}
+	commonJS := readBody(t, commonJSResp)
+	if commonJSResp.StatusCode != http.StatusOK || !strings.Contains(commonJS, "CatscoUI") {
+		t.Fatalf("GET /ui/common.js = %d, missing CatscoUI namespace", commonJSResp.StatusCode)
 	}
 
 	appJSResp, err := h.client.Get(h.srv.URL + "/ui/app.js")
@@ -621,7 +727,7 @@ func TestAPIKeysUIAndCLIAuthPageServing(t *testing.T) {
 	if ct := cliAuthResp.Header.Get("Content-Type"); !strings.Contains(ct, "text/html") {
 		t.Fatalf("GET /cli-auth Content-Type = %q, want text/html", ct)
 	}
-	for _, want := range []string{"/ui/cli-auth.js", "/ui/styles.css", `id="device-approve-form"`, `id="device-code-input"`} {
+	for _, want := range []string{"/ui/common.js", "/ui/cli-auth.js", "/ui/styles.css", `id="device-approve-form"`, `id="device-code-input"`} {
 		if !strings.Contains(cliAuthHTML, want) {
 			t.Fatalf("GET /cli-auth HTML missing %q", want)
 		}
