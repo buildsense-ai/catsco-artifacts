@@ -26,7 +26,7 @@ func (s *Server) handleOpenArtifact(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ident, err := s.cfg.Auth.Verify(r.Context(), auth.ExtractVerifyRequest(r, art.OwnerID))
+	ident, err := s.verifyIdentity(r.Context(), auth.ExtractVerifyRequest(r, friendCheckOwner(art)))
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "auth_error", "failed to verify identity")
 		return
@@ -99,7 +99,7 @@ func (s *Server) setAppSessionCookie(w http.ResponseWriter, r *http.Request, use
 }
 
 func (s *Server) resolveSubdomainIdentity(r *http.Request, art contract.Artifact) (auth.Identity, bool, error) {
-	authReq := auth.ExtractVerifyRequest(r, art.OwnerID)
+	authReq := auth.ExtractVerifyRequest(r, friendCheckOwner(art))
 	if authReq.BearerToken == "" {
 		if c, err := r.Cookie(auth.AppSessionCookieName); err == nil && strings.TrimSpace(c.Value) != "" {
 			if claims, verifyErr := s.handoff.VerifyAppSession(c.Value, art.Slug); verifyErr == nil {
@@ -123,7 +123,7 @@ func (s *Server) resolveSubdomainIdentity(r *http.Request, art contract.Artifact
 		}
 		authReq.CookieHeader = stripCookieByName(authReq.CookieHeader, auth.AppSessionCookieName)
 	}
-	ident, err := s.cfg.Auth.Verify(r.Context(), authReq)
+	ident, err := s.verifyIdentity(r.Context(), authReq)
 	return ident, false, err
 }
 

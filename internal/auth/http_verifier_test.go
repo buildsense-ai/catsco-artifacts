@@ -109,15 +109,55 @@ func TestHTTPVerifier(t *testing.T) {
 	})
 
 	t.Run("verifies friend-only lookup using pre-authenticated user_id", func(t *testing.T) {
-		id, err := v.Verify(context.Background(), auth.VerifyRequest{
+		bobFriend, err := v.Verify(context.Background(), auth.VerifyRequest{
 			UserID:        "user-bob",
 			FriendOfOwner: "user-alice",
 		})
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if !id.Authenticated || id.UserID != "user-bob" || !id.IsFriend {
-			t.Fatalf("unexpected identity: %+v", id)
+		if !bobFriend.Authenticated || bobFriend.UserID != "user-bob" || !bobFriend.IsFriend {
+			t.Fatalf("expected bob to be friend of alice, got %+v", bobFriend)
+		}
+
+		carolFriend, err := v.Verify(context.Background(), auth.VerifyRequest{
+			UserID:        "user-carol",
+			FriendOfOwner: "user-alice",
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if carolFriend.IsFriend {
+			t.Fatalf("expected carol NOT to be friend of alice, got %+v", carolFriend)
 		}
 	})
+}
+
+func TestDevVerifierFriendLookupByUserID(t *testing.T) {
+	dev := auth.NewDevVerifier()
+	dev.AddUser("alice-tok", "user-alice", "Alice")
+	dev.AddUser("bob-tok", "user-bob", "Bob")
+	dev.AddFriend("user-alice", "user-bob")
+
+	friendIdent, err := dev.Verify(context.Background(), auth.VerifyRequest{
+		UserID:        "user-bob",
+		FriendOfOwner: "user-alice",
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !friendIdent.Authenticated || !friendIdent.IsFriend {
+		t.Fatalf("expected authenticated friend for user-bob, got %+v", friendIdent)
+	}
+
+	nonFriendIdent, err := dev.Verify(context.Background(), auth.VerifyRequest{
+		UserID:        "user-carol",
+		FriendOfOwner: "user-alice",
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if nonFriendIdent.IsFriend {
+		t.Fatalf("expected carol not to be friend, got %+v", nonFriendIdent)
+	}
 }

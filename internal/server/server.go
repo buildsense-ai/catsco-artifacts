@@ -131,6 +131,7 @@ func (s *Server) registerRoutes() {
 	s.registerGitAndReleaseRoutes()
 	s.registerActionRoutes()
 	s.registerGrantAndPlatformRoutes()
+	s.registerTokenAndDeviceRoutes()
 	s.registerHandoffRoutes()
 	s.registerWebUIAndDevRoutes()
 }
@@ -200,7 +201,7 @@ func (s *Server) decorateArtifact(r *http.Request, art contract.Artifact) contra
 }
 
 func (s *Server) handleCreateArtifact(w http.ResponseWriter, r *http.Request) {
-	ident, err := s.cfg.Auth.Verify(r.Context(), auth.ExtractVerifyRequest(r, ""))
+	ident, err := s.verifyIdentity(r.Context(), auth.ExtractVerifyRequest(r, ""))
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "auth_error", "failed to verify identity")
 		return
@@ -316,7 +317,7 @@ func (s *Server) commitTemplateToGit(ctx context.Context, artifactID, tpl string
 
 func (s *Server) handleListArtifacts(w http.ResponseWriter, r *http.Request) {
 	baseReq := auth.ExtractVerifyRequest(r, "")
-	ident, err := s.cfg.Auth.Verify(r.Context(), baseReq)
+	ident, err := s.verifyIdentity(r.Context(), baseReq)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "auth_error", "failed to verify identity")
 		return
@@ -354,7 +355,7 @@ func (s *Server) handleListArtifacts(w http.ResponseWriter, r *http.Request) {
 			if !cached {
 				fReq := baseReq
 				fReq.FriendOfOwner = art.OwnerID
-				fIdent, err := s.cfg.Auth.Verify(r.Context(), fReq)
+				fIdent, err := s.verifyIdentity(r.Context(), fReq)
 				if err != nil {
 					writeError(w, http.StatusBadGateway, "auth_error", "failed to verify friend access")
 					return
@@ -398,7 +399,7 @@ func (s *Server) handleGetArtifact(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ident, err := s.cfg.Auth.Verify(r.Context(), auth.ExtractVerifyRequest(r, art.OwnerID))
+	ident, err := s.verifyIdentity(r.Context(), auth.ExtractVerifyRequest(r, friendCheckOwner(art)))
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "auth_error", "failed to verify identity")
 		return
@@ -486,7 +487,7 @@ func (s *Server) handleAccessCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ident, err := s.cfg.Auth.Verify(r.Context(), auth.ExtractVerifyRequest(r, art.OwnerID))
+	ident, err := s.verifyIdentity(r.Context(), auth.ExtractVerifyRequest(r, friendCheckOwner(art)))
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "auth_error", "failed to verify identity")
 		return

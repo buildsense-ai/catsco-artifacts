@@ -30,7 +30,9 @@ func NewHTTPVerifier(endpoint string, client *http.Client) *HTTPVerifier {
 }
 
 // Verify forwards BearerToken and/or CookieHeader to the upstream auth service
-// and decodes the resolved Visitor Identity.
+// and decodes the resolved Visitor Identity. When neither is provided but both
+// UserID and FriendOfOwner are populated (PAT friend lookup), it queries the
+// upstream auth service for friendship status.
 func (h *HTTPVerifier) Verify(ctx context.Context, req VerifyRequest) (Identity, error) {
 	if strings.TrimSpace(req.BearerToken) == "" && strings.TrimSpace(req.CookieHeader) == "" && strings.TrimSpace(req.UserID) == "" {
 		return Identity{Authenticated: false}, nil

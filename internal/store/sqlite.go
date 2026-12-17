@@ -95,6 +95,39 @@ CREATE TABLE IF NOT EXISTS schedule_runs (
 	PRIMARY KEY (artifact_id, schedule_name),
 	FOREIGN KEY(artifact_id) REFERENCES artifacts(id) ON DELETE CASCADE
 );
+
+CREATE TABLE IF NOT EXISTS api_tokens (
+	id TEXT PRIMARY KEY,
+	user_id TEXT NOT NULL,
+	display_name TEXT NOT NULL DEFAULT '',
+	label TEXT NOT NULL DEFAULT '',
+	token_prefix TEXT NOT NULL,
+	token_hash TEXT NOT NULL UNIQUE,
+	created_at TEXT NOT NULL,
+	last_used_at TEXT NOT NULL DEFAULT '',
+	revoked_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_api_tokens_user ON api_tokens(user_id, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_api_tokens_hash ON api_tokens(token_hash);
+
+CREATE TABLE IF NOT EXISTS cli_device_codes (
+	device_code TEXT PRIMARY KEY,
+	user_code TEXT NOT NULL UNIQUE,
+	label TEXT NOT NULL DEFAULT '',
+	status TEXT NOT NULL DEFAULT 'pending',
+	user_id TEXT NOT NULL DEFAULT '',
+	display_name TEXT NOT NULL DEFAULT '',
+	token_id TEXT NOT NULL DEFAULT '',
+	token_prefix TEXT NOT NULL DEFAULT '',
+	minted_token_enc TEXT NOT NULL DEFAULT '',
+	expires_at TEXT NOT NULL,
+	created_at TEXT NOT NULL,
+	approved_at TEXT NOT NULL DEFAULT '',
+	consumed_at TEXT NOT NULL DEFAULT ''
+);
+
+CREATE INDEX IF NOT EXISTS idx_cli_device_codes_expires ON cli_device_codes(expires_at);
 `
 
 // SQLiteStore implements Store using pure-Go SQLite in WAL mode.
