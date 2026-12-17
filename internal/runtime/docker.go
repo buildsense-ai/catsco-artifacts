@@ -40,7 +40,7 @@ const (
 // network and therefore cannot bypass EgressProxy to reach host/RFC1918/metadata
 // IPs via raw sockets.
 const gatewayScript = `
-import os, socket, threading
+import os, socket, threading, time
 
 EGRESS_HOST = os.environ["EGRESS_HOST"]
 EGRESS_PORT = int(os.environ["EGRESS_PORT"])
@@ -87,6 +87,7 @@ def tcp_forward_server(listen_port, target_host, target_port):
 def handle_tcp_forward(client, target_host, target_port):
     try:
         upstream = socket.create_connection((target_host, target_port), timeout=10)
+        upstream.settimeout(None)
     except Exception:
         client.close()
         return
@@ -132,7 +133,19 @@ def handle_connect(client):
             client.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
             client.close()
             return
-        upstream = socket.create_connection((host, int(port_str)), timeout=10)
+        upstream = None
+        last_err = None
+        for attempt in range(3):
+            try:
+                upstream = socket.create_connection((host, int(port_str)), timeout=10)
+                upstream.settimeout(None)
+                break
+            except OSError as exc:
+                last_err = exc
+                if attempt < 2:
+                    time.sleep(0.05)
+        if upstream is None:
+            raise last_err
         client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         if rest:
             upstream.sendall(rest)
@@ -588,6 +601,13 @@ func (d *DockerBackend) buildRunArgs(containerName, internalNet, imageID string,
 	}
 	if err := os.MkdirAll(absDataDir, 0o755); err != nil {
 		return nil, fmt.Errorf("ensure data dir %s: %w", absDataDir, err)
+	}
+	// Containers run with --cap-drop ALL (no CAP_DAC_OVERRIDE), and may run as
+	// UID 0 or a non-root image user (e.g. node=1000) that differs from the
+	// host service UID. Ensure the per-Artifact isolated /data mount is writable
+	// inside the container on Linux (including 0700 temp dirs in CI).
+	if err := os.Chmod(absDataDir, 0o777); err != nil {
+		return nil, fmt.Errorf("chmod data dir %s: %w", absDataDir, err)
 	}
 	if d.cfg.DataQuotaBytes > 0 {
 		used, err := directorySizeBytes(absDataDir)

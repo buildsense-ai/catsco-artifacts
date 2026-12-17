@@ -34,12 +34,8 @@ func (s *Server) gitURL(r *http.Request, art contract.Artifact) string {
 	if base := strings.TrimRight(strings.TrimSpace(s.cfg.PublicBaseURL), "/"); base != "" {
 		return fmt.Sprintf("%s/git/%s.git", base, art.ID)
 	}
-	if r != nil && strings.TrimSpace(r.Host) != "" {
-		scheme := s.cfg.Scheme
-		if r.TLS != nil {
-			scheme = "https"
-		}
-		return fmt.Sprintf("%s://%s/git/%s.git", scheme, r.Host, art.ID)
+	if base := s.requestHostBaseURL(r); base != "" {
+		return fmt.Sprintf("%s/git/%s.git", base, art.ID)
 	}
 	if s.publicPort != "" {
 		return fmt.Sprintf("%s://artifact.%s:%s/git/%s.git", s.cfg.Scheme, s.cfg.Domain, s.publicPort, art.ID)
@@ -77,7 +73,7 @@ func writeGitUnauthorized(w http.ResponseWriter, msg string) {
 }
 
 func (s *Server) authorizeGitRequest(w http.ResponseWriter, r *http.Request, art contract.Artifact, writeOp bool) bool {
-	ident, err := s.cfg.Auth.Verify(r.Context(), extractGitVerifyRequest(r, art.OwnerID))
+	ident, err := s.verifyIdentity(r.Context(), extractGitVerifyRequest(r, friendCheckOwner(art)))
 	if err != nil {
 		http.Error(w, "failed to verify identity", http.StatusBadGateway)
 		return false
@@ -183,7 +179,7 @@ func (s *Server) handleGitReceivePack(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) requireOwnerArtifact(w http.ResponseWriter, r *http.Request, forbiddenMsg string) (contract.Artifact, auth.Identity, bool) {
-	ident, err := s.cfg.Auth.Verify(r.Context(), auth.ExtractVerifyRequest(r, ""))
+	ident, err := s.verifyIdentity(r.Context(), auth.ExtractVerifyRequest(r, ""))
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "auth_error", "failed to verify identity")
 		return contract.Artifact{}, auth.Identity{}, false
@@ -317,7 +313,7 @@ func decodeOptionalJSON(r io.Reader, dst any) error {
 }
 
 func (s *Server) handleForkArtifact(w http.ResponseWriter, r *http.Request) {
-	ident, err := s.cfg.Auth.Verify(r.Context(), auth.ExtractVerifyRequest(r, ""))
+	ident, err := s.verifyIdentity(r.Context(), auth.ExtractVerifyRequest(r, ""))
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "auth_error", "failed to verify identity")
 		return

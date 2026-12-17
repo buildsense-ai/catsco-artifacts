@@ -1,0 +1,84 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>catsco-artifacts — CLI 设备授权</title>
+  <link rel="stylesheet" href="/ui/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-mark" aria-hidden="true"></span>
+        <a href="/" class="brand-name brand-link">catsco-artifacts</a>
+        <span class="brand-divider">/</span>
+        <span class="brand-subtitle" data-i18n="cli_auth_subtitle">CLI 设备授权</span>
+        <span id="dev-badge" class="badge badge-neutral hidden" data-i18n="local_dev">本地开发模式</span>
+      </div>
+
+      <div class="topbar-controls">
+        <div id="dev-account-control" class="control-group hidden">
+          <label for="account-select" class="sr-only" data-i18n="visitor_account">Visitor 账号</label>
+          <select id="account-select" class="input input-compact"></select>
+        </div>
+
+        <div class="segmented" role="group" aria-label="Language">
+          <button id="lang-zh-btn" type="button" class="seg-btn active" data-lang="zh">中文</button>
+          <button id="lang-en-btn" type="button" class="seg-btn" data-lang="en">EN</button>
+        </div>
+
+        <a href="/" class="btn btn-secondary btn-compact" data-i18n="back_to_console">返回控制台</a>
+      </div>
+    </header>
+
+    <main class="main-content auth-page-main">
+      <section class="card auth-card">
+        <div class="card-header">
+          <div>
+            <h1 class="auth-heading" data-i18n="heading">授权 CLI / Agent 设备</h1>
+            <p class="muted" data-i18n="subheading">核对终端显示的验证码后点击批准，系统将为当前登录账号签发一个可独立撤销的 Personal API Key。</p>
+          </div>
+        </div>
+
+        <div id="auth-identity-box" class="auth-identity-box"></div>
+        <div id="auth-alert" class="toast hidden" role="status" aria-live="polite"></div>
+
+        <form id="device-approve-form" class="stack">
+          <div class="field">
+            <label for="device-code-input" data-i18n="code_label">设备验证码</label>
+            <input id="device-code-input" name="user_code" class="input mono device-code-input" placeholder="ABCD-EFGH" autocomplete="off" required>
+          </div>
+
+          <div class="field">
+            <label for="device-label-input" data-i18n="label_label">设备名称（可选）</label>
+            <input id="device-label-input" name="label" class="input" data-i18n-placeholder="label_placeholder" placeholder="例如：MacBook Pro / Claude Code / XiaoBa" maxlength="128">
+          </div>
+
+          <div id="manual-token-box" class="field hidden">
+            <label for="manual-token-input" data-i18n="manual_token_label">Bearer Token（未检测到浏览器会话时使用）</label>
+            <div class="field-row">
+              <input id="manual-token-input" type="password" class="input grow mono" data-i18n-placeholder="manual_token_placeholder" placeholder="粘贴现有 Bearer token 或会话凭据" autocomplete="off">
+              <button id="manual-token-apply-btn" type="button" class="btn btn-secondary btn-compact" data-i18n="verify_btn">验证身份</button>
+            </div>
+          </div>
+
+          <div class="field-row">
+            <button id="approve-btn" type="submit" class="btn btn-primary" data-i18n="approve_btn">批准授权</button>
+            <a href="/" class="btn btn-secondary" data-i18n="cancel_btn">取消</a>
+          </div>
+        </form>
+
+        <div id="approve-success" class="secret-banner hidden">
+          <div class="secret-banner-title" data-i18n="approved_title">已批准授权</div>
+          <p class="muted" data-i18n="approved_desc">终端将自动接收新的 Personal API Key。你现在可以关闭此页面，或前往控制台的“API 密钥”页面随时撤销该密钥。</p>
+          <div id="approved-meta" class="mono muted"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/ui/common.js" defer></script>
+  <script src="/ui/cli-auth.js" defer></script>
+</body>
+</html>

@@ -26,6 +26,7 @@ type Identity struct {
 type VerifyRequest struct {
 	BearerToken   string
 	CookieHeader  string
+	UserID        string // optional pre-authenticated user_id for friend-only lookup (app session cookie / PAT)
 	FriendOfOwner string
 }
 
@@ -120,13 +121,32 @@ func (d *DevVerifier) Accounts() []contract.DevAccount {
 }
 
 // Verify checks BearerToken first, falling back to the catsco_session cookie.
+// When no credential is supplied but both UserID and FriendOfOwner are set
+// (used after local PAT verification), Verify resolves friendship status.
 func (d *DevVerifier) Verify(_ context.Context, req VerifyRequest) (Identity, error) {
 	token := strings.TrimSpace(req.BearerToken)
 	if token == "" && req.CookieHeader != "" {
 		token = parseCookieValue(req.CookieHeader, DevSessionCookieName)
 	}
 	if token == "" {
-		return Identity{Authenticated: false}, nil
+		uid := strings.TrimSpace(req.UserID)
+		owner := strings.TrimSpace(req.FriendOfOwner)
+		if uid == "" || owner == "" {
+			return Identity{Authenticated: false}, nil
+		}
+		d.mu.RLock()
+		isFriend := uid == owner
+		if !isFriend {
+			if set, exists := d.friends[owner]; exists {
+				_, isFriend = set[uid]
+			}
+		}
+		d.mu.RUnlock()
+		return Identity{
+			Authenticated: true,
+			UserID:        uid,
+			IsFriend:      isFriend,
+		}, nil
 	}
 
 	d.mu.RLock()

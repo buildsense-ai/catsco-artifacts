@@ -7,6 +7,9 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
+	"net/url"
 	"os"
 	"strings"
 )
@@ -22,9 +25,12 @@ type IO struct {
 }
 
 type globalOptions struct {
-	serverURL string
-	token     string
-	jsonOut   bool
+	serverURL       string
+	serverSetByFlag bool
+	token           string
+	tokenSetByFlag  bool
+	configPath      string
+	jsonOut         bool
 }
 
 type usageError struct {
@@ -49,12 +55,7 @@ func Run(ctx context.Context, args []string, ioCfg IO) int {
 	}
 
 	opts := globalOptions{
-		serverURL: strings.TrimSpace(ioCfg.Getenv("ARTIFACT_SERVER_URL")),
-		token:     strings.TrimSpace(ioCfg.Getenv("ARTIFACT_TOKEN")),
-		jsonOut:   detectJSONFlag(args),
-	}
-	if opts.serverURL == "" {
-		opts.serverURL = defaultServerURL
+		jsonOut: detectJSONFlag(args),
 	}
 
 	topFS := flag.NewFlagSet("artifact-cli", flag.ContinueOnError)
@@ -69,6 +70,7 @@ func Run(ctx context.Context, args []string, ioCfg IO) int {
 		writeCommandError(ioCfg.Err, opts.jsonOut, &usageError{msg: err.Error()})
 		return 2
 	}
+	recordGlobalFlagVisits(topFS, &opts)
 
 	rest := topFS.Args()
 	if helpFlag || len(rest) == 0 {
@@ -89,6 +91,12 @@ func Run(ctx context.Context, args []string, ioCfg IO) int {
 
 	var err error
 	switch subcmd {
+	case "login":
+		err = runLogin(ctx, subArgs, &opts, ioCfg)
+	case "logout":
+		err = runLogout(ctx, subArgs, &opts, ioCfg)
+	case "whoami":
+		err = runWhoAmI(ctx, subArgs, &opts, ioCfg)
 	case "create":
 		err = runCreate(ctx, subArgs, &opts, ioCfg)
 	case "deploy":
@@ -124,9 +132,21 @@ func Run(ctx context.Context, args []string, ioCfg IO) int {
 }
 
 func registerGlobalFlags(fs *flag.FlagSet, opts *globalOptions) {
-	fs.StringVar(&opts.serverURL, "server", opts.serverURL, "Artifact server base URL (env: ARTIFACT_SERVER_URL)")
+	fs.StringVar(&opts.serverURL, "server", opts.serverURL, "Artifact server base URL (env: ARTIFACT_SERVER_URL, ARTIFACT_SERVER)")
 	fs.StringVar(&opts.token, "token", opts.token, "Bearer auth token (env: ARTIFACT_TOKEN)")
+	fs.StringVar(&opts.configPath, "config", opts.configPath, "path to local config file (env: ARTIFACT_CONFIG)")
 	fs.BoolVar(&opts.jsonOut, "json", opts.jsonOut, "emit structured JSON output")
+}
+
+func recordGlobalFlagVisits(fs *flag.FlagSet, opts *globalOptions) {
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "server":
+			opts.serverSetByFlag = true
+		case "token":
+			opts.tokenSetByFlag = true
+		}
+	})
 }
 
 func newSubcommandFlagSet(name string, opts *globalOptions) *flag.FlagSet {
@@ -134,6 +154,95 @@ func newSubcommandFlagSet(name string, opts *globalOptions) *flag.FlagSet {
 	fs.SetOutput(io.Discard)
 	registerGlobalFlags(fs, opts)
 	return fs
+}
+
+func parseSubcommandFlags(fs *flag.FlagSet, args []string, opts *globalOptions, ioCfg IO, strictConfig bool) ([]string, error) {
+	pos, err := parseInterspersedFlags(fs, args, ioCfg.Out)
+	if err != nil {
+		return nil, err
+	}
+	recordGlobalFlagVisits(fs, opts)
+	if err := resolveEffectiveOptions(opts, ioCfg, strictConfig); err != nil {
+		return nil, err
+	}
+	return pos, nil
+}
+
+func resolveEffectiveOptions(opts *globalOptions, ioCfg IO, strictConfig bool) error {
+	var savedCfg LocalConfig
+	cfgPath, pathErr := resolveConfigPath(opts.configPath, ioCfg.Getenv)
+	if pathErr == nil && cfgPath != "" {
+		loaded, _, loadErr := loadLocalConfig(cfgPath)
+		if loadErr != nil && strictConfig {
+			return loadErr
+		}
+		if loadErr == nil {
+			savedCfg = loaded
+		}
+	}
+
+	if !opts.serverSetByFlag {
+		envServer := strings.TrimSpace(ioCfg.Getenv("ARTIFACT_SERVER_URL"))
+		if envServer == "" {
+			envServer = strings.TrimSpace(ioCfg.Getenv("ARTIFACT_SERVER"))
+		}
+		switch {
+		case envServer != "":
+			opts.serverURL = envServer
+		case strings.TrimSpace(savedCfg.Server) != "":
+			opts.serverURL = strings.TrimSpace(savedCfg.Server)
+		default:
+			opts.serverURL = defaultServerURL
+		}
+	} else {
+		opts.serverURL = strings.TrimSpace(opts.serverURL)
+		if opts.serverURL == "" {
+			opts.serverURL = defaultServerURL
+		}
+	}
+
+	if !opts.tokenSetByFlag {
+		if envTok := strings.TrimSpace(ioCfg.Getenv("ARTIFACT_TOKEN")); envTok != "" {
+			opts.token = envTok
+		} else if strings.TrimSpace(savedCfg.Token) != "" && serversMatch(opts.serverURL, savedCfg.Server) {
+			opts.token = strings.TrimSpace(savedCfg.Token)
+		}
+	} else {
+		opts.token = strings.TrimSpace(opts.token)
+	}
+
+	return nil
+}
+
+func normalizeServerURL(raw string) string {
+	trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if trimmed == "" {
+		return ""
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return strings.ToLower(trimmed)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if (scheme == "http" && port == "80") || (scheme == "https" && port == "443") {
+		port = ""
+	}
+	hostPort := host
+	if port != "" {
+		hostPort = net.JoinHostPort(host, port)
+	} else if strings.Contains(host, ":") {
+		hostPort = "[" + host + "]"
+	}
+	path := strings.TrimRight(u.Path, "/")
+	return scheme + "://" + hostPort + path
+}
+
+func serversMatch(a, b string) bool {
+	na := normalizeServerURL(a)
+	nb := normalizeServerURL(b)
+	return na != "" && na == nb
 }
 
 // parseInterspersedFlags allows flags and positional arguments in any order
@@ -221,9 +330,15 @@ func printRootUsage(w io.Writer) {
 	fmt.Fprintln(w, `Usage: artifact-cli [global flags] <command> [command flags] [args]
 
 Global flags:
-  --server <url>    Artifact server URL (env: ARTIFACT_SERVER_URL, default: http://localhost:8080)
-  --token <token>   Visitor Bearer token (env: ARTIFACT_TOKEN)
+  --server <url>    Artifact server URL (env: ARTIFACT_SERVER_URL, ARTIFACT_SERVER; default: saved config or http://localhost:8080)
+  --token <token>   Visitor Bearer token / PAT (env: ARTIFACT_TOKEN; default: saved config)
+  --config <path>   Local config file path (env: ARTIFACT_CONFIG; default: ~/.config/catsco-artifacts/config.json)
   --json            Emit structured JSON output
+
+Authentication commands:
+  login     Authenticate via browser Device Flow (or --token <pat>) and save credentials locally
+  whoami    Show the authenticated Visitor identity and active server
+  logout    Remove locally stored credentials (pass --revoke to also revoke the PAT on the server)
 
 Dev/Ops commands:
   create    Create a new Artifact
@@ -247,6 +362,7 @@ func writeJSONOut(w io.Writer, v any) error {
 type jsonErrorEnvelope struct {
 	Error             string          `json:"error"`
 	Code              string          `json:"code,omitempty"`
+	Hint              string          `json:"hint,omitempty"`
 	StatusCode        int             `json:"status_code,omitempty"`
 	ReleaseID         string          `json:"release_id,omitempty"`
 	BuildLog          string          `json:"build_log,omitempty"`
@@ -258,10 +374,15 @@ type jsonErrorEnvelope struct {
 func writeCommandError(w io.Writer, asJSON bool, err error) {
 	var apiErr *APIError
 	if errors.As(err, &apiErr) {
+		hint := ""
+		if apiErr.StatusCode == http.StatusUnauthorized {
+			hint = authLoginHint
+		}
 		if asJSON {
 			_ = writeJSONOut(w, jsonErrorEnvelope{
 				Error:             apiErr.Message,
 				Code:              apiErr.Code,
+				Hint:              hint,
 				StatusCode:        apiErr.StatusCode,
 				ReleaseID:         apiErr.ReleaseID,
 				BuildLog:          apiErr.BuildLog,
@@ -275,6 +396,9 @@ func writeCommandError(w io.Writer, asJSON bool, err error) {
 			fmt.Fprintf(w, "error (%d %s): %s\n", apiErr.StatusCode, apiErr.Code, apiErr.Message)
 		} else {
 			fmt.Fprintf(w, "error (%d): %s\n", apiErr.StatusCode, apiErr.Message)
+		}
+		if hint != "" {
+			fmt.Fprintf(w, "Hint: %s\n", hint)
 		}
 		if apiErr.GrantURL != "" {
 			fmt.Fprintf(w, "Grant URL: %s\n", apiErr.GrantURL)

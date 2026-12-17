@@ -11,9 +11,17 @@ import (
 )
 
 func TestHTTPVerifier(t *testing.T) {
-	var upstreamCalls int
+	var (
+		upstreamCalls      int
+		lastInternalSecret string
+	)
 	authSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		upstreamCalls++
+		if r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		lastInternalSecret = r.Header.Get("X-Internal-Secret")
 		switch r.Header.Get("Authorization") {
 		case "Bearer valid-bob":
 			isFriend := r.URL.Query().Get("friend_of_owner") == "user-alice"
@@ -33,6 +41,15 @@ func TestHTTPVerifier(t *testing.T) {
 					Authenticated: true,
 					UserID:        "user-alice",
 					DisplayName:   "Alice",
+				})
+				return
+			}
+			if uid := r.URL.Query().Get("user_id"); uid != "" {
+				isFriend := uid == "user-bob" && r.URL.Query().Get("friend_of_owner") == "user-alice"
+				_ = json.NewEncoder(w).Encode(auth.Identity{
+					Authenticated: true,
+					UserID:        uid,
+					IsFriend:      isFriend,
 				})
 				return
 			}
@@ -98,4 +115,79 @@ func TestHTTPVerifier(t *testing.T) {
 			t.Fatal("expected error on upstream 500")
 		}
 	})
+
+	t.Run("verifies friend-only lookup using pre-authenticated user_id", func(t *testing.T) {
+		bobFriend, err := v.Verify(context.Background(), auth.VerifyRequest{
+			UserID:        "user-bob",
+			FriendOfOwner: "user-alice",
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !bobFriend.Authenticated || bobFriend.UserID != "user-bob" || !bobFriend.IsFriend {
+			t.Fatalf("expected bob to be friend of alice, got %+v", bobFriend)
+		}
+
+		carolFriend, err := v.Verify(context.Background(), auth.VerifyRequest{
+			UserID:        "user-carol",
+			FriendOfOwner: "user-alice",
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if carolFriend.IsFriend {
+			t.Fatalf("expected carol NOT to be friend of alice, got %+v", carolFriend)
+		}
+		if lastInternalSecret != "" {
+			t.Fatalf("expected empty X-Internal-Secret when InternalSecret is unset, got %q", lastInternalSecret)
+		}
+	})
+
+	t.Run("sends X-Internal-Secret header when InternalSecret is configured", func(t *testing.T) {
+		vSecret := auth.NewHTTPVerifier(authSrv.URL, authSrv.Client())
+		vSecret.InternalSecret = "top-secret-internal-key"
+
+		id, err := vSecret.Verify(context.Background(), auth.VerifyRequest{
+			UserID:        "user-bob",
+			FriendOfOwner: "user-alice",
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !id.Authenticated || !id.IsFriend {
+			t.Fatalf("expected authenticated friend, got %+v", id)
+		}
+		if lastInternalSecret != "top-secret-internal-key" {
+			t.Fatalf("X-Internal-Secret = %q, want %q", lastInternalSecret, "top-secret-internal-key")
+		}
+	})
+}
+
+func TestDevVerifierFriendLookupByUserID(t *testing.T) {
+	dev := auth.NewDevVerifier()
+	dev.AddUser("alice-tok", "user-alice", "Alice")
+	dev.AddUser("bob-tok", "user-bob", "Bob")
+	dev.AddFriend("user-alice", "user-bob")
+
+	friendIdent, err := dev.Verify(context.Background(), auth.VerifyRequest{
+		UserID:        "user-bob",
+		FriendOfOwner: "user-alice",
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !friendIdent.Authenticated || !friendIdent.IsFriend {
+		t.Fatalf("expected authenticated friend for user-bob, got %+v", friendIdent)
+	}
+
+	nonFriendIdent, err := dev.Verify(context.Background(), auth.VerifyRequest{
+		UserID:        "user-carol",
+		FriendOfOwner: "user-alice",
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if nonFriendIdent.IsFriend {
+		t.Fatalf("expected carol not to be friend, got %+v", nonFriendIdent)
+	}
 }

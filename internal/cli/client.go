@@ -168,6 +168,37 @@ func decodeAPIError(statusCode int, body []byte, retryAfterHeader string) *APIEr
 	}
 }
 
+func (c *apiClient) WhoAmI(ctx context.Context) (contract.WhoAmIResponse, error) {
+	var resp contract.WhoAmIResponse
+	if err := c.doJSON(ctx, http.MethodGet, "/v1/whoami", nil, nil, &resp); err != nil {
+		return contract.WhoAmIResponse{}, err
+	}
+	return resp, nil
+}
+
+func (c *apiClient) StartDeviceAuth(ctx context.Context, req contract.DeviceStartRequest) (contract.DeviceStartResponse, error) {
+	var resp contract.DeviceStartResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/v1/auth/device/start", nil, req, &resp); err != nil {
+		return contract.DeviceStartResponse{}, err
+	}
+	return resp, nil
+}
+
+func (c *apiClient) PollDeviceAuth(ctx context.Context, deviceCode string) (contract.DevicePollResponse, error) {
+	var resp contract.DevicePollResponse
+	if err := c.doJSON(ctx, http.MethodPost, "/v1/auth/device/poll", nil, contract.DevicePollRequest{
+		DeviceCode: deviceCode,
+	}, &resp); err != nil {
+		return contract.DevicePollResponse{}, err
+	}
+	return resp, nil
+}
+
+func (c *apiClient) RevokeToken(ctx context.Context, tokenID string) error {
+	reqPath := fmt.Sprintf("/v1/tokens/%s", url.PathEscape(strings.TrimSpace(tokenID)))
+	return c.doJSON(ctx, http.MethodDelete, reqPath, nil, nil, nil)
+}
+
 func (c *apiClient) CreateArtifact(ctx context.Context, req contract.CreateArtifactRequest) (contract.Artifact, error) {
 	var art contract.Artifact
 	if err := c.doJSON(ctx, http.MethodPost, "/v1/apps", nil, req, &art); err != nil {

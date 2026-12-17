@@ -30,17 +30,21 @@ func main() {
 	var (
 		addr            = flag.String("addr", envOrDefault("ARTIFACT_ADDR", ":8080"), "HTTP listen address")
 		domain          = flag.String("domain", envOrDefault("ARTIFACT_DOMAIN", "localhost"), "base domain for <slug>.artifact.<domain>")
+		appDomain       = flag.String("app-domain", envOrDefault("ARTIFACT_APP_DOMAIN", ""), "independent hosted Artifact domain suffix (e.g. app.catsco.fun -> <slug>.app.catsco.fun)")
 		scheme          = flag.String("scheme", envOrDefault("ARTIFACT_SCHEME", "http"), "public URL scheme (http or https)")
 		dataDir         = flag.String("data-dir", envOrDefault("ARTIFACT_DATA_DIR", "./data"), "data directory for SQLite DB and immutable Releases")
 		dbPath          = flag.String("db-path", envOrDefault("ARTIFACT_DB_PATH", ""), "SQLite database path (default: <data-dir>/catsco-artifacts.db)")
-		authMode        = flag.String("auth-mode", envOrDefault("ARTIFACT_AUTH_MODE", "dev"), "auth adapter mode: dev or http")
-		authURL         = flag.String("auth-url", envOrDefault("ARTIFACT_AUTH_URL", ""), "upstream auth verify URL when auth-mode=http")
+		authMode         = flag.String("auth-mode", envOrDefault("ARTIFACT_AUTH_MODE", "dev"), "auth adapter mode: dev or http")
+		authURL          = flag.String("auth-url", envOrDefault("ARTIFACT_AUTH_URL", ""), "upstream auth verify URL when auth-mode=http")
+		authVerifySecret = flag.String("auth-verify-secret", envOrDefault("ARTIFACT_AUTH_VERIFY_SECRET", ""), "optional shared secret sent as X-Internal-Secret to --auth-url")
 		chathubMode     = flag.String("chathub-mode", envOrDefault("ARTIFACT_CHATHUB_MODE", "dev"), "ChatHub adapter mode: dev or http")
 		chathubURL      = flag.String("chathub-url", envOrDefault("ARTIFACT_CHATHUB_URL", ""), "upstream CatsCompany ChatHub base URL when chathub-mode=http")
 		grantURL        = flag.String("grant-url", envOrDefault("ARTIFACT_GRANT_URL", ""), "CatsCompany Session Grant authorization URL returned in grant_required responses")
 		grantKey        = flag.String("grant-key", envOrDefault("ARTIFACT_GRANT_KEY", ""), "AES-256-GCM encryption key material for Session Grants at rest")
 		platformSecret  = flag.String("platform-secret", envOrDefault("ARTIFACT_PLATFORM_SECRET", ""), "HMAC secret for per-Artifact PLATFORM_API_URL authentication")
 		publicBaseURL   = flag.String("public-base-url", envOrDefault("ARTIFACT_PUBLIC_BASE_URL", ""), "optional public base URL for control-plane and Git Smart HTTP URLs")
+		handoffSecret   = flag.String("handoff-secret", envOrDefault("ARTIFACT_HANDOFF_SECRET", ""), "shared HMAC secret for cross-domain handoff_code SSO and catsco_app_session cookies")
+		handoffURL      = flag.String("handoff-url", envOrDefault("ARTIFACT_HANDOFF_URL", ""), "optional main-site handoff URL for unauthenticated private/friends browser visits")
 		runtimeMode      = flag.String("runtime", envOrDefault("ARTIFACT_RUNTIME", "docker"), "dynamic Artifact runtime driver: docker or none")
 		dockerStorageOpt = flag.String("docker-storage-opt", envOrDefault("ARTIFACT_DOCKER_STORAGE_OPT", ""), "optional Docker --storage-opt size cap (e.g. 512m on xfs+pquota)")
 		dataQuotaBytes   = flag.Int64("data-quota-bytes", envInt64OrDefault("ARTIFACT_DATA_QUOTA_BYTES", 1<<30), "persistent /data volume quota per Artifact in bytes (default 1 GiB)")
@@ -49,6 +53,15 @@ func main() {
 		enableScheduler = flag.Bool("enable-scheduler", envBoolOrDefault("ARTIFACT_ENABLE_SCHEDULER", true), "enable Cron scheduler for artifact.json schedules[]")
 	)
 	flag.Parse()
+
+	if err := validateStartupConfig(startupConfig{
+		AuthMode:      *authMode,
+		AppDomain:     *appDomain,
+		HandoffSecret: *handoffSecret,
+		HandoffURL:    *handoffURL,
+	}); err != nil {
+		log.Fatalf("invalid configuration: %v", err)
+	}
 
 	resolvedDBPath := strings.TrimSpace(*dbPath)
 	if resolvedDBPath == "" {
@@ -69,7 +82,9 @@ func main() {
 		if strings.TrimSpace(*authURL) == "" {
 			log.Fatal("ARTIFACT_AUTH_URL / --auth-url is required when --auth-mode=http")
 		}
-		verifier = auth.NewHTTPVerifier(*authURL, nil)
+		httpVerifier := auth.NewHTTPVerifier(*authURL, nil)
+		httpVerifier.InternalSecret = strings.TrimSpace(*authVerifySecret)
+		verifier = httpVerifier
 	case "dev":
 		dev := auth.NewDevVerifier()
 		dev.AddUser("alice-token", "alice", "Alice")
@@ -157,12 +172,7 @@ func main() {
 		},
 	})
 
-	var derivedPublicPort string
-	if strings.TrimSpace(*publicBaseURL) == "" {
-		if _, port, err := net.SplitHostPort(strings.TrimSpace(*addr)); err == nil {
-			derivedPublicPort = port
-		}
-	}
+	derivedPublicPort := deriveListenPublicPort(*scheme, *publicBaseURL, *addr)
 
 	handler := server.New(server.Config{
 		Store:         st,
@@ -173,9 +183,12 @@ func main() {
 		Grants:        grantSvc,
 		DevInbox:      devInbox,
 		Domain:        *domain,
+		AppDomain:     *appDomain,
 		Scheme:        *scheme,
 		PublicPort:    derivedPublicPort,
 		PublicBaseURL: *publicBaseURL,
+		HandoffSecret: *handoffSecret,
+		HandoffURL:    *handoffURL,
 	})
 
 	httpSrv := &http.Server{
@@ -197,7 +210,11 @@ func main() {
 	}
 
 	go func() {
-		log.Printf("artifact-server listening on %s (domain=*.artifact.%s, auth=%s, chathub=%s)", *addr, *domain, *authMode, *chathubMode)
+		appHostPattern := "*.artifact." + *domain
+		if strings.TrimSpace(*appDomain) != "" {
+			appHostPattern = "*." + strings.Trim(strings.TrimSpace(*appDomain), ".")
+		}
+		log.Printf("artifact-server listening on %s (apps=%s, auth=%s, chathub=%s)", *addr, appHostPattern, *authMode, *chathubMode)
 		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("http server failed: %v", err)
 		}
@@ -209,6 +226,42 @@ func main() {
 	if err := httpSrv.Shutdown(shutdownCtx); err != nil {
 		log.Printf("graceful shutdown error: %v", err)
 	}
+}
+
+type startupConfig struct {
+	AuthMode      string
+	AppDomain     string
+	HandoffSecret string
+	HandoffURL    string
+}
+
+// deriveListenPublicPort inherits the local listen port ONLY for plain HTTP
+// local/dev deployments when --public-base-url is omitted. Under --scheme=https
+// the server always sits behind a TLS reverse proxy, so leaking an internal
+// listen port such as :8080 into https:// Artifact URLs would break links.
+func deriveListenPublicPort(scheme, publicBaseURL, listenAddr string) string {
+	if strings.TrimSpace(publicBaseURL) != "" {
+		return ""
+	}
+	if !strings.EqualFold(strings.TrimSpace(scheme), "http") {
+		return ""
+	}
+	_, port, err := net.SplitHostPort(strings.TrimSpace(listenAddr))
+	if err != nil {
+		return ""
+	}
+	return port
+}
+
+func validateStartupConfig(cfg startupConfig) error {
+	if strings.TrimSpace(cfg.HandoffSecret) == "" {
+		hasHandoffURL := strings.TrimSpace(cfg.HandoffURL) != ""
+		isHTTPWithAppDomain := strings.EqualFold(strings.TrimSpace(cfg.AuthMode), "http") && strings.TrimSpace(cfg.AppDomain) != ""
+		if hasHandoffURL || isHTTPWithAppDomain {
+			return errors.New("ARTIFACT_HANDOFF_SECRET / --handoff-secret is required when --handoff-url is set or when --auth-mode=http with --app-domain")
+		}
+	}
+	return nil
 }
 
 func envOrDefault(key, fallback string) string {

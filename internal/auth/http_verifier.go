@@ -11,10 +11,11 @@ import (
 )
 
 // HTTPVerifier delegates token and cookie verification to an upstream platform
-// auth endpoint over HTTP.
+// auth endpoint over HTTP (POST /internal/auth/verify).
 type HTTPVerifier struct {
-	endpoint string
-	client   *http.Client
+	endpoint       string
+	client         *http.Client
+	InternalSecret string
 }
 
 // NewHTTPVerifier creates an HTTPVerifier targeting endpoint. If client is nil,
@@ -30,9 +31,11 @@ func NewHTTPVerifier(endpoint string, client *http.Client) *HTTPVerifier {
 }
 
 // Verify forwards BearerToken and/or CookieHeader to the upstream auth service
-// and decodes the resolved Visitor Identity.
+// and decodes the resolved Visitor Identity. When neither is provided but both
+// UserID and FriendOfOwner are populated (PAT friend lookup), it queries the
+// upstream auth service for friendship status.
 func (h *HTTPVerifier) Verify(ctx context.Context, req VerifyRequest) (Identity, error) {
-	if strings.TrimSpace(req.BearerToken) == "" && strings.TrimSpace(req.CookieHeader) == "" {
+	if strings.TrimSpace(req.BearerToken) == "" && strings.TrimSpace(req.CookieHeader) == "" && strings.TrimSpace(req.UserID) == "" {
 		return Identity{Authenticated: false}, nil
 	}
 
@@ -40,15 +43,21 @@ func (h *HTTPVerifier) Verify(ctx context.Context, req VerifyRequest) (Identity,
 	if err != nil {
 		return Identity{}, fmt.Errorf("invalid auth endpoint %q: %w", h.endpoint, err)
 	}
-	if req.FriendOfOwner != "" {
-		q := u.Query()
-		q.Set("friend_of_owner", req.FriendOfOwner)
-		u.RawQuery = q.Encode()
+	q := u.Query()
+	if uid := strings.TrimSpace(req.UserID); uid != "" {
+		q.Set("user_id", uid)
 	}
+	if req.FriendOfOwner != "" {
+		q.Set("friend_of_owner", req.FriendOfOwner)
+	}
+	u.RawQuery = q.Encode()
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), nil)
 	if err != nil {
 		return Identity{}, fmt.Errorf("create auth request: %w", err)
+	}
+	if secret := strings.TrimSpace(h.InternalSecret); secret != "" {
+		httpReq.Header.Set("X-Internal-Secret", secret)
 	}
 	if req.BearerToken != "" {
 		httpReq.Header.Set("Authorization", "Bearer "+req.BearerToken)
