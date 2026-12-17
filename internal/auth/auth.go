@@ -26,10 +26,8 @@ type Identity struct {
 type VerifyRequest struct {
 	BearerToken   string
 	CookieHeader  string
+	UserID        string // optional pre-authenticated user_id for friend-only lookup (app session cookie / PAT)
 	FriendOfOwner string
-	// UserID is an optional already-authenticated user ID (e.g. resolved from a
-	// local PAT) used solely with FriendOfOwner to verify friendship status.
-	UserID string
 }
 
 // Verifier is the external auth seam that validates platform tokens or session cookies.

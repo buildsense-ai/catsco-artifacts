@@ -36,7 +36,7 @@ func TestHTTPVerifier(t *testing.T) {
 				})
 				return
 			}
-			if uid := r.URL.Query().Get("user_id"); uid != "" && r.URL.Query().Get("friend_of_owner") != "" {
+			if uid := r.URL.Query().Get("user_id"); uid != "" {
 				isFriend := uid == "user-bob" && r.URL.Query().Get("friend_of_owner") == "user-alice"
 				_ = json.NewEncoder(w).Encode(auth.Identity{
 					Authenticated: true,
@@ -108,7 +108,7 @@ func TestHTTPVerifier(t *testing.T) {
 		}
 	})
 
-	t.Run("forwards user_id and friend_of_owner for PAT friend lookup", func(t *testing.T) {
+	t.Run("verifies friend-only lookup using pre-authenticated user_id", func(t *testing.T) {
 		bobFriend, err := v.Verify(context.Background(), auth.VerifyRequest{
 			UserID:        "user-bob",
 			FriendOfOwner: "user-alice",
@@ -116,7 +116,7 @@ func TestHTTPVerifier(t *testing.T) {
 		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
 		}
-		if !bobFriend.IsFriend {
+		if !bobFriend.Authenticated || bobFriend.UserID != "user-bob" || !bobFriend.IsFriend {
 			t.Fatalf("expected bob to be friend of alice, got %+v", bobFriend)
 		}
 

@@ -34,9 +34,7 @@ func NewHTTPVerifier(endpoint string, client *http.Client) *HTTPVerifier {
 // UserID and FriendOfOwner are populated (PAT friend lookup), it queries the
 // upstream auth service for friendship status.
 func (h *HTTPVerifier) Verify(ctx context.Context, req VerifyRequest) (Identity, error) {
-	hasCreds := strings.TrimSpace(req.BearerToken) != "" || strings.TrimSpace(req.CookieHeader) != ""
-	hasFriendLookup := strings.TrimSpace(req.UserID) != "" && strings.TrimSpace(req.FriendOfOwner) != ""
-	if !hasCreds && !hasFriendLookup {
+	if strings.TrimSpace(req.BearerToken) == "" && strings.TrimSpace(req.CookieHeader) == "" && strings.TrimSpace(req.UserID) == "" {
 		return Identity{Authenticated: false}, nil
 	}
 
@@ -45,11 +43,11 @@ func (h *HTTPVerifier) Verify(ctx context.Context, req VerifyRequest) (Identity,
 		return Identity{}, fmt.Errorf("invalid auth endpoint %q: %w", h.endpoint, err)
 	}
 	q := u.Query()
+	if uid := strings.TrimSpace(req.UserID); uid != "" {
+		q.Set("user_id", uid)
+	}
 	if req.FriendOfOwner != "" {
 		q.Set("friend_of_owner", req.FriendOfOwner)
-	}
-	if !hasCreds && req.UserID != "" {
-		q.Set("user_id", strings.TrimSpace(req.UserID))
 	}
 	u.RawQuery = q.Encode()
 
