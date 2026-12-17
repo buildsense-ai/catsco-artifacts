@@ -692,3 +692,443 @@ func TestCLINeverLeaksSavedPATToDifferentServer(t *testing.T) {
 		t.Fatalf("saved PAT for server A leaked to server B on logout --revoke: %v", receivedAuthHeaders)
 	}
 }
+
+func TestCLILoginStartFinishFlagConflicts(t *testing.T) {
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		http.Error(w, "should not be called", http.StatusInternalServerError)
+	}))
+	t.Cleanup(srv.Close)
+
+	env := newCLITestEnv(t, nil)
+	cases := []struct {
+		name     string
+		args     []string
+		wantText []string
+	}{
+		{
+			name:     "start with finish",
+			args:     []string{"login", "--server", srv.URL, "--start", "--finish", "dev_code_123"},
+			wantText: []string{"--start", "--finish"},
+		},
+		{
+			name:     "start with token",
+			args:     []string{"login", "--server", srv.URL, "--start", "--token", "alice-token"},
+			wantText: []string{"--start", "--token"},
+		},
+		{
+			name:     "finish with token",
+			args:     []string{"login", "--server", srv.URL, "--finish", "dev_code_123", "--token", "alice-token"},
+			wantText: []string{"--finish", "--token"},
+		},
+		{
+			name:     "empty finish value",
+			args:     []string{"login", "--server", srv.URL, "--finish", "   "},
+			wantText: []string{"--finish", "empty"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res := env.runCLI(nil, tc.args...)
+			if res.ExitCode != 2 {
+				t.Fatalf("expected usage exit code 2 for %v, got exit=%d stdout=%q stderr=%q", tc.args, res.ExitCode, res.Stdout, res.Stderr)
+			}
+			for _, want := range tc.wantText {
+				if !strings.Contains(res.Stderr, want) {
+					t.Fatalf("expected stderr for %v to contain %q, got:\n%s", tc.args, want, res.Stderr)
+				}
+			}
+		})
+	}
+
+	if hits != 0 {
+		t.Fatalf("expected conflicting login flags to fail fast without contacting server, got %d requests", hits)
+	}
+}
+
+func TestCLILoginStartNonBlocking(t *testing.T) {
+	var startCalls, pollCalls int
+	var gotLabels []string
+	mockSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/auth/device/start":
+			startCalls++
+			var req contract.DeviceStartRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			gotLabels = append(gotLabels, req.Label)
+			_ = json.NewEncoder(w).Encode(contract.DeviceStartResponse{
+				DeviceCode:      "dev_code_nonblocking_abc123",
+				UserCode:        "WXYZ-2345",
+				VerificationURL: "http://example.test/cli-auth?code=WXYZ-2345",
+				ExpiresIn:       600,
+				Interval:        2,
+			})
+		case "/v1/auth/device/poll":
+			pollCalls++
+			http.Error(w, "poll must not be called by --start", http.StatusInternalServerError)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(mockSrv.Close)
+
+	env := newCLITestEnv(t, nil)
+	cfgPath := filepath.Join(env.xdgConfigHome, "catsco-artifacts", "config.json")
+
+	// 1. JSON mode: emits a single JSON object with all 5 fields and exits 0 immediately without polling.
+	jsonRes := env.runCLI(nil, "login", "--start", "--server", mockSrv.URL, "--label", "agent-xiaoba", "--json")
+	if jsonRes.ExitCode != 0 {
+		t.Fatalf("login --start --json failed (exit=%d): stdout=%q stderr=%q", jsonRes.ExitCode, jsonRes.Stdout, jsonRes.Stderr)
+	}
+	if strings.TrimSpace(jsonRes.Stderr) != "" {
+		t.Fatalf("expected empty stderr for login --start --json, got %q", jsonRes.Stderr)
+	}
+	var startOut contract.DeviceStartResponse
+	if err := json.Unmarshal([]byte(jsonRes.Stdout), &startOut); err != nil {
+		t.Fatalf("expected single valid JSON object on stdout, err=%v stdout=%q", err, jsonRes.Stdout)
+	}
+	if startOut.VerificationURL != "http://example.test/cli-auth?code=WXYZ-2345" ||
+		startOut.UserCode != "WXYZ-2345" ||
+		startOut.DeviceCode != "dev_code_nonblocking_abc123" ||
+		startOut.ExpiresIn != 600 ||
+		startOut.Interval != 2 {
+		t.Fatalf("unexpected login --start --json output: %+v", startOut)
+	}
+
+	// 2. Text mode: prints human-readable verification_url, user_code, device_code, expires_in, interval and exits 0.
+	textRes := env.runCLI(nil, "login", "--start", "--server", mockSrv.URL, "--label", "agent-codex")
+	if textRes.ExitCode != 0 {
+		t.Fatalf("login --start text failed (exit=%d): stdout=%q stderr=%q", textRes.ExitCode, textRes.Stdout, textRes.Stderr)
+	}
+	for _, want := range []string{
+		"http://example.test/cli-auth?code=WXYZ-2345",
+		"WXYZ-2345",
+		"dev_code_nonblocking_abc123",
+		"600",
+		"2",
+	} {
+		if !strings.Contains(textRes.Stdout, want) {
+			t.Fatalf("expected login --start text output to contain %q, got:\n%s", want, textRes.Stdout)
+		}
+	}
+
+	if startCalls != 2 || pollCalls != 0 {
+		t.Fatalf("expected 2 start calls and 0 poll calls, got start=%d poll=%d", startCalls, pollCalls)
+	}
+	if len(gotLabels) != 2 || gotLabels[0] != "agent-xiaoba" || gotLabels[1] != "agent-codex" {
+		t.Fatalf("expected labels forwarded to device/start, got %v", gotLabels)
+	}
+	if _, err := os.Stat(cfgPath); !os.IsNotExist(err) {
+		t.Fatalf("expected login --start not to create config.json, stat err=%v", err)
+	}
+}
+
+func TestCLILoginTwoStepStartApproveFinishAndWhoAmI(t *testing.T) {
+	env := newCLITestEnv(t, nil)
+
+	// 1. JSON two-step flow: --start -> browser approval -> --finish -> config.json (0600) -> whoami.
+	startRes := env.runCLI(nil, "login", "--start", "--server", env.srv.URL, "--label", "agent-turn-1", "--json")
+	if startRes.ExitCode != 0 {
+		t.Fatalf("login --start --json failed (exit=%d): stdout=%s stderr=%s", startRes.ExitCode, startRes.Stdout, startRes.Stderr)
+	}
+	var startOut contract.DeviceStartResponse
+	if err := json.Unmarshal([]byte(startRes.Stdout), &startOut); err != nil {
+		t.Fatalf("decode login --start --json: %v\nstdout=%s", err, startRes.Stdout)
+	}
+	if !strings.HasPrefix(startOut.VerificationURL, env.srv.URL+"/cli-auth?code=") {
+		t.Fatalf("unexpected verification_url: %q", startOut.VerificationURL)
+	}
+	if !userCodePattern.MatchString(startOut.UserCode) || strings.TrimSpace(startOut.DeviceCode) == "" {
+		t.Fatalf("unexpected start codes: %+v", startOut)
+	}
+	if startOut.ExpiresIn <= 0 || startOut.Interval <= 0 {
+		t.Fatalf("expected positive expires_in and interval, got %+v", startOut)
+	}
+
+	// Simulate Visitor browser approval between turns.
+	env.approveDeviceCode("alice-token", startOut.UserCode, "")
+
+	// Turn 2: Agent completes login with --finish <device_code>.
+	finishRes := env.runCLI(nil, "login", "--finish", startOut.DeviceCode, "--server", env.srv.URL, "--json")
+	if finishRes.ExitCode != 0 {
+		t.Fatalf("login --finish --json failed (exit=%d): stdout=%s stderr=%s", finishRes.ExitCode, finishRes.Stdout, finishRes.Stderr)
+	}
+	var finishOut struct {
+		Authenticated bool   `json:"authenticated"`
+		Server        string `json:"server"`
+		UserID        string `json:"user_id"`
+		DisplayName   string `json:"display_name"`
+		AuthMethod    string `json:"auth_method"`
+		TokenID       string `json:"token_id"`
+		Label         string `json:"label"`
+		ConfigPath    string `json:"config_path"`
+	}
+	if err := json.Unmarshal([]byte(finishRes.Stdout), &finishOut); err != nil {
+		t.Fatalf("decode login --finish --json: %v\nstdout=%s", err, finishRes.Stdout)
+	}
+	if !finishOut.Authenticated || finishOut.Server != env.srv.URL ||
+		finishOut.UserID != "user_alice" || finishOut.DisplayName != "Alice" ||
+		finishOut.AuthMethod != "pat" || finishOut.TokenID == "" || finishOut.Label != "agent-turn-1" {
+		t.Fatalf("unexpected login --finish --json output: %+v", finishOut)
+	}
+
+	// Verify persisted config file with 0600 permissions and all required credential fields.
+	cfgPath := filepath.Join(env.xdgConfigHome, "catsco-artifacts", "config.json")
+	info, err := os.Stat(cfgPath)
+	if err != nil {
+		t.Fatalf("expected config file at %s: %v", cfgPath, err)
+	}
+	if goruntime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		t.Fatalf("expected config file permissions 0600, got %o", info.Mode().Perm())
+	}
+	rawCfg, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read config.json: %v", err)
+	}
+	var savedCfg struct {
+		Server      string `json:"server"`
+		Token       string `json:"token"`
+		UserID      string `json:"user_id"`
+		DisplayName string `json:"display_name"`
+		TokenID     string `json:"token_id"`
+		Label       string `json:"label"`
+	}
+	if err := json.Unmarshal(rawCfg, &savedCfg); err != nil {
+		t.Fatalf("decode config.json: %v\nraw=%s", err, string(rawCfg))
+	}
+	if savedCfg.Server != env.srv.URL || !strings.HasPrefix(savedCfg.Token, contract.PATPrefix) ||
+		savedCfg.UserID != "user_alice" || savedCfg.DisplayName != "Alice" ||
+		savedCfg.TokenID != finishOut.TokenID || savedCfg.Label != "agent-turn-1" {
+		t.Fatalf("unexpected persisted config.json: %+v", savedCfg)
+	}
+
+	// Subsequent whoami succeeds using persisted config without --server or --token.
+	whoRes := env.runCLI(nil, "whoami", "--json")
+	if whoRes.ExitCode != 0 {
+		t.Fatalf("whoami after --finish failed (exit=%d): stderr=%s", whoRes.ExitCode, whoRes.Stderr)
+	}
+	if !strings.Contains(whoRes.Stdout, `"user_alice"`) || !strings.Contains(whoRes.Stdout, `"agent-turn-1"`) {
+		t.Fatalf("unexpected whoami output after --finish: %s", whoRes.Stdout)
+	}
+
+	// 2. Human-readable text flow on an isolated XDG_CONFIG_HOME.
+	textEnv := map[string]string{"XDG_CONFIG_HOME": t.TempDir()}
+	startText := env.runCLI(textEnv, "login", "--start", "--server", env.srv.URL, "--label", "agent-text")
+	if startText.ExitCode != 0 {
+		t.Fatalf("login --start text failed (exit=%d): stderr=%s", startText.ExitCode, startText.Stderr)
+	}
+	uMatch := userCodePattern.FindStringSubmatch(startText.Stdout)
+	if len(uMatch) < 2 {
+		t.Fatalf("could not find user_code in login --start text output:\n%s", startText.Stdout)
+	}
+	devCodePattern := regexp.MustCompile(`(?m)^Device code:\s+(\S+)\s*$`)
+	dMatch := devCodePattern.FindStringSubmatch(startText.Stdout)
+	if len(dMatch) < 2 {
+		t.Fatalf("could not find device_code in login --start text output:\n%s", startText.Stdout)
+	}
+
+	env.approveDeviceCode("bob-token", uMatch[1], "")
+
+	finishText := env.runCLI(textEnv, "login", "--finish", dMatch[1], "--server", env.srv.URL)
+	if finishText.ExitCode != 0 {
+		t.Fatalf("login --finish text failed (exit=%d): stdout=%s stderr=%s", finishText.ExitCode, finishText.Stdout, finishText.Stderr)
+	}
+	for _, want := range []string{"Logged in as Bob (user_bob)", env.srv.URL, "agent-text"} {
+		if !strings.Contains(finishText.Stdout, want) {
+			t.Fatalf("expected login --finish text output to contain %q, got:\n%s", want, finishText.Stdout)
+		}
+	}
+	bobWho := env.runCLI(textEnv, "whoami")
+	if bobWho.ExitCode != 0 || !strings.Contains(bobWho.Stdout, "user_bob") {
+		t.Fatalf("expected whoami after text --finish to identify Bob, got exit=%d stdout=%s stderr=%s", bobWho.ExitCode, bobWho.Stdout, bobWho.Stderr)
+	}
+}
+
+func TestCLILoginFinishPollingIntervalAndTimeout(t *testing.T) {
+	// 1. Poll transitions from pending (interval=1) to approved -> succeeds and persists credentials.
+	var pollTimes []time.Time
+	approveOnSecond := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path != "/v1/auth/device/poll" {
+			http.NotFound(w, r)
+			return
+		}
+		pollTimes = append(pollTimes, time.Now())
+		if len(pollTimes) == 1 {
+			_ = json.NewEncoder(w).Encode(contract.DevicePollResponse{
+				Status:   contract.DeviceCodeStatusPending,
+				Interval: 1,
+			})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(contract.DevicePollResponse{
+			Status:      contract.DeviceCodeStatusApproved,
+			Token:       "catsco_pat_polled_secret_value",
+			TokenID:     "tok_polled_1",
+			TokenPrefix: "catsco_pat_polled",
+			Label:       "polled-device",
+			UserID:      "user_alice",
+			DisplayName: "Alice",
+		})
+	}))
+	t.Cleanup(approveOnSecond.Close)
+
+	env := newCLITestEnv(t, nil)
+	pollEnv := map[string]string{"XDG_CONFIG_HOME": t.TempDir()}
+	res := env.runCLI(pollEnv, "login", "--finish", "dev_pending_then_ok", "--server", approveOnSecond.URL, "--timeout", "5s", "--json")
+	if res.ExitCode != 0 {
+		t.Fatalf("expected --finish to poll until approved, got exit=%d stdout=%s stderr=%s", res.ExitCode, res.Stdout, res.Stderr)
+	}
+	if len(pollTimes) != 2 {
+		t.Fatalf("expected exactly 2 poll attempts, got %d", len(pollTimes))
+	}
+	if gap := pollTimes[1].Sub(pollTimes[0]); gap < 800*time.Millisecond {
+		t.Fatalf("expected --finish to honor server poll interval (~1s), got gap=%v", gap)
+	}
+
+	// 2. Always pending -> honors --timeout and fails cleanly without writing config.
+	var timeoutPolls int
+	alwaysPending := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path != "/v1/auth/device/poll" {
+			http.NotFound(w, r)
+			return
+		}
+		timeoutPolls++
+		_ = json.NewEncoder(w).Encode(contract.DevicePollResponse{
+			Status:   contract.DeviceCodeStatusPending,
+			Interval: 1,
+		})
+	}))
+	t.Cleanup(alwaysPending.Close)
+
+	timeoutXDG := t.TempDir()
+	start := time.Now()
+	timeoutRes := env.runCLI(map[string]string{"XDG_CONFIG_HOME": timeoutXDG},
+		"login", "--finish", "dev_always_pending", "--server", alwaysPending.URL, "--timeout", "300ms",
+	)
+	elapsed := time.Since(start)
+	if timeoutRes.ExitCode == 0 {
+		t.Fatalf("expected non-zero exit when --finish times out, got stdout=%s", timeoutRes.Stdout)
+	}
+	if elapsed > 3*time.Second {
+		t.Fatalf("expected --finish --timeout 300ms to fail promptly, took %v", elapsed)
+	}
+	if timeoutPolls < 1 {
+		t.Fatalf("expected at least 1 poll attempt before timeout, got %d", timeoutPolls)
+	}
+	if !strings.Contains(strings.ToLower(timeoutRes.Stderr), "timed out") {
+		t.Fatalf("expected timeout error message on stderr, got:\n%s", timeoutRes.Stderr)
+	}
+	if _, err := os.Stat(filepath.Join(timeoutXDG, "catsco-artifacts", "config.json")); !os.IsNotExist(err) {
+		t.Fatalf("expected no config.json written on timeout, stat err=%v", err)
+	}
+}
+
+func TestCLILoginFinishExpiredReplayedAndUnknownErrors(t *testing.T) {
+	env := newCLITestEnv(t, nil)
+
+	// 1. Complete a valid two-step login first so we can verify replay & errors never clobber saved config.
+	startRes := env.runCLI(nil, "login", "--start", "--server", env.srv.URL, "--label", "replay-check", "--json")
+	if startRes.ExitCode != 0 {
+		t.Fatalf("login --start failed: stderr=%s", startRes.Stderr)
+	}
+	var startOut contract.DeviceStartResponse
+	if err := json.Unmarshal([]byte(startRes.Stdout), &startOut); err != nil {
+		t.Fatalf("decode start output: %v", err)
+	}
+	env.approveDeviceCode("alice-token", startOut.UserCode, "")
+
+	firstFinish := env.runCLI(nil, "login", "--finish", startOut.DeviceCode, "--server", env.srv.URL, "--json")
+	if firstFinish.ExitCode != 0 {
+		t.Fatalf("first login --finish failed: stderr=%s", firstFinish.Stderr)
+	}
+
+	// 2. Replaying the already-consumed device_code fails with a clear actionable error (text and --json).
+	replayText := env.runCLI(nil, "login", "--finish", startOut.DeviceCode, "--server", env.srv.URL)
+	if replayText.ExitCode == 0 {
+		t.Fatalf("expected non-zero exit on replayed device_code (text), got stdout=%s", replayText.Stdout)
+	}
+	if !strings.Contains(strings.ToLower(replayText.Stderr), "consumed") || !strings.Contains(replayText.Stderr, "artifact-cli login --start") {
+		t.Fatalf("expected actionable consumed-code error on stderr, got:\n%s", replayText.Stderr)
+	}
+
+	replayJSON := env.runCLI(nil, "login", "--finish", startOut.DeviceCode, "--server", env.srv.URL, "--json")
+	if replayJSON.ExitCode == 0 {
+		t.Fatalf("expected non-zero exit on replayed device_code (--json), got stdout=%s", replayJSON.Stdout)
+	}
+	var replayErr struct {
+		StatusCode int    `json:"status_code"`
+		Code       string `json:"code"`
+		Error      string `json:"error"`
+		Hint       string `json:"hint"`
+	}
+	if err := json.Unmarshal([]byte(replayJSON.Stderr), &replayErr); err != nil {
+		t.Fatalf("decode replay --json stderr: %v\nstderr=%s", err, replayJSON.Stderr)
+	}
+	if replayErr.StatusCode != http.StatusGone || replayErr.Code != "device_code_consumed" || !strings.Contains(replayErr.Hint, "artifact-cli login --start") {
+		t.Fatalf("expected 410 device_code_consumed + actionable hint, got %+v", replayErr)
+	}
+
+	// 3. Unknown device_code fails with 404 and actionable hint.
+	unknownJSON := env.runCLI(nil, "login", "--finish", "does_not_exist_code", "--server", env.srv.URL, "--json")
+	if unknownJSON.ExitCode == 0 {
+		t.Fatalf("expected non-zero exit for unknown device_code, got stdout=%s", unknownJSON.Stdout)
+	}
+	var unknownErr struct {
+		StatusCode int    `json:"status_code"`
+		Code       string `json:"code"`
+		Hint       string `json:"hint"`
+	}
+	if err := json.Unmarshal([]byte(unknownJSON.Stderr), &unknownErr); err != nil {
+		t.Fatalf("decode unknown --json stderr: %v\nstderr=%s", err, unknownJSON.Stderr)
+	}
+	if unknownErr.StatusCode != http.StatusNotFound || !strings.Contains(unknownErr.Hint, "artifact-cli login --start") {
+		t.Fatalf("expected 404 + actionable hint for unknown device_code, got %+v", unknownErr)
+	}
+
+	// 4. Expired device_code (HTTP 200 status=expired) fails immediately with actionable error (text and --json).
+	expiredSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/v1/auth/device/poll" {
+			_ = json.NewEncoder(w).Encode(contract.DevicePollResponse{
+				Status: contract.DeviceCodeStatusExpired,
+			})
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(expiredSrv.Close)
+
+	expiredText := env.runCLI(nil, "login", "--finish", "expired_dev_code", "--server", expiredSrv.URL)
+	if expiredText.ExitCode == 0 {
+		t.Fatalf("expected non-zero exit for expired device_code (text), got stdout=%s", expiredText.Stdout)
+	}
+	if !strings.Contains(strings.ToLower(expiredText.Stderr), "expired") || !strings.Contains(expiredText.Stderr, "artifact-cli login --start") {
+		t.Fatalf("expected actionable expired error on stderr, got:\n%s", expiredText.Stderr)
+	}
+
+	expiredJSON := env.runCLI(nil, "login", "--finish", "expired_dev_code", "--server", expiredSrv.URL, "--json")
+	if expiredJSON.ExitCode == 0 {
+		t.Fatalf("expected non-zero exit for expired device_code (--json), got stdout=%s", expiredJSON.Stdout)
+	}
+	var expiredErr struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(expiredJSON.Stderr), &expiredErr); err != nil {
+		t.Fatalf("decode expired --json stderr: %v\nstderr=%s", err, expiredJSON.Stderr)
+	}
+	if !strings.Contains(strings.ToLower(expiredErr.Error), "expired") || !strings.Contains(expiredErr.Error, "artifact-cli login --start") {
+		t.Fatalf("expected actionable expired JSON error, got %+v", expiredErr)
+	}
+
+	// 5. Existing valid Alice config must remain intact after all failed --finish attempts.
+	stillAlice := env.runCLI(nil, "whoami", "--json")
+	if stillAlice.ExitCode != 0 || !strings.Contains(stillAlice.Stdout, `"user_alice"`) {
+		t.Fatalf("expected existing Alice config preserved after failed --finish calls, got exit=%d stdout=%s stderr=%s",
+			stillAlice.ExitCode, stillAlice.Stdout, stillAlice.Stderr)
+	}
+}

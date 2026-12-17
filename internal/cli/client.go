@@ -20,6 +20,7 @@ type APIError struct {
 	StatusCode        int
 	Code              string
 	Message           string
+	Hint              string
 	ReleaseID         string
 	BuildLog          string
 	GrantURL          string

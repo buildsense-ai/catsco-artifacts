@@ -374,8 +374,8 @@ type jsonErrorEnvelope struct {
 func writeCommandError(w io.Writer, asJSON bool, err error) {
 	var apiErr *APIError
 	if errors.As(err, &apiErr) {
-		hint := ""
-		if apiErr.StatusCode == http.StatusUnauthorized {
+		hint := apiErr.Hint
+		if hint == "" && apiErr.StatusCode == http.StatusUnauthorized {
 			hint = authLoginHint
 		}
 		if asJSON {
