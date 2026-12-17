@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -535,5 +537,179 @@ func TestSubdomainDevLoginHandoffAndProdIsolation(t *testing.T) {
 	_ = prodResp.Body.Close()
 	if prodResp.StatusCode != http.StatusUnauthorized || len(prodResp.Cookies()) != 0 {
 		t.Fatalf("expected production server to reject /__catsco_dev_login with 401 and no cookies, got %d cookies=%v", prodResp.StatusCode, prodResp.Cookies())
+	}
+}
+
+func TestControlPlaneUIConfigSignInOrigin(t *testing.T) {
+	t.Run("exposes sanitized scheme+host origin from HandoffURL without leaking path, query, or secrets", func(t *testing.T) {
+		dataDir := t.TempDir()
+		st, err := store.OpenSQLite(filepath.Join(dataDir, "ui-cfg.db"))
+		if err != nil {
+			t.Fatalf("OpenSQLite: %v", err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+
+		const secretVal = "super-secret-handoff-key-never-leak"
+		ts := httptest.NewServer(server.New(server.Config{
+			Store:         st,
+			Auth:          prodOnlyVerifier{},
+			Pipeline:      release.NewPipeline(release.Config{Store: st, DataDir: dataDir}),
+			Domain:        "catsco.cc",
+			Scheme:        "https",
+			HandoffSecret: secretVal,
+			HandoffURL:    "https://login.custom.example:8443/auth/artifact-handoff?token=secret-query",
+		}))
+		t.Cleanup(ts.Close)
+
+		resp, err := http.Get(ts.URL + "/v1/ui/config")
+		if err != nil {
+			t.Fatalf("GET /v1/ui/config: %v", err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /v1/ui/config status = %d, want 200", resp.StatusCode)
+		}
+		body := string(raw)
+		for _, forbidden := range []string{secretVal, "artifact-handoff", "secret-query"} {
+			if strings.Contains(body, forbidden) {
+				t.Fatalf("GET /v1/ui/config leaked sensitive/path data %q in %s", forbidden, body)
+			}
+		}
+		var cfg contract.UIConfigResponse
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			t.Fatalf("decode UIConfigResponse: %v", err)
+		}
+		if cfg.SignInOrigin != "https://login.custom.example:8443" {
+			t.Fatalf("sign_in_origin = %q, want %q", cfg.SignInOrigin, "https://login.custom.example:8443")
+		}
+	})
+
+	t.Run("returns empty sign_in_origin when HandoffURL is unset", func(t *testing.T) {
+		h := newTestHarness(t, nil)
+		resp, err := h.client.Get(h.srv.URL + "/v1/ui/config")
+		if err != nil {
+			t.Fatalf("GET /v1/ui/config: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /v1/ui/config status = %d, want 200", resp.StatusCode)
+		}
+		var cfg contract.UIConfigResponse
+		if err := json.NewDecoder(resp.Body).Decode(&cfg); err != nil {
+			t.Fatalf("decode UIConfigResponse: %v", err)
+		}
+		if cfg.SignInOrigin != "" {
+			t.Fatalf("sign_in_origin = %q, want empty", cfg.SignInOrigin)
+		}
+	})
+}
+
+func TestControlPlaneAnonymousSignInCTAAndJSValidity(t *testing.T) {
+	h := newTestHarness(t, nil)
+
+	fetchText := func(path string) string {
+		t.Helper()
+		resp, err := h.client.Get(h.srv.URL + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200", path, resp.StatusCode)
+		}
+		return string(raw)
+	}
+
+	indexHTML := fetchText("/")
+	for _, marker := range []string{`id="catscompany-signin-link"`, `id="signin-notice"`} {
+		if !strings.Contains(indexHTML, marker) {
+			t.Fatalf("GET / HTML missing anonymous sign-in marker %q", marker)
+		}
+	}
+
+	commonJS := fetchText("/ui/common.js")
+	appJS := fetchText("/ui/app.js")
+	cliAuthJS := fetchText("/ui/cli-auth.js")
+
+	for _, marker := range []string{
+		"resolveSignInOrigin",
+		"shouldShowSignInCTA",
+		"https://app.catsco.cc",
+		"https://app.catsco.cn",
+		"/v1/ui/config",
+	} {
+		if !strings.Contains(commonJS, marker) {
+			t.Fatalf("/ui/common.js missing expected marker %q", marker)
+		}
+	}
+
+	for _, marker := range []string{
+		"登录 CatsCompany",
+		"Sign in via CatsCompany",
+		"app.catsco.cc",
+		"app.catsco.cn",
+		"catscompany-signin-link",
+		"signin-notice",
+	} {
+		if !strings.Contains(appJS, marker) {
+			t.Fatalf("/ui/app.js missing expected sign-in CTA/note marker %q", marker)
+		}
+	}
+
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; skipping JS syntax and behavioral evaluation")
+	}
+
+	tmpDir := t.TempDir()
+	for name, content := range map[string]string{
+		"common.js":   commonJS,
+		"app.js":      appJS,
+		"cli-auth.js": cliAuthJS,
+	} {
+		p := filepath.Join(tmpDir, name)
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		cmd := exec.Command(nodeBin, "--check", p)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("node --check %s failed: %v\n%s", name, err, string(out))
+		}
+	}
+
+	// Behavioral verification of resolveSignInOrigin and shouldShowSignInCTA in common.js.
+	verifyScript := `
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+const code = fs.readFileSync(process.argv[1], "utf8");
+const sandbox = {
+  URL,
+  window: {},
+  localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  document: { documentElement: {}, cookie: "", querySelectorAll: () => [] },
+};
+vm.runInNewContext(code, sandbox);
+const UI = sandbox.window.CatscoUI;
+
+assert.strictEqual(UI.resolveSignInOrigin("artifacts.catsco.cc", ""), "https://app.catsco.cc");
+assert.strictEqual(UI.resolveSignInOrigin("artifacts.catsco.cn", ""), "https://app.catsco.cn");
+assert.strictEqual(UI.resolveSignInOrigin("artifacts.catsco.cn", "https://app.catsco.cc"), "https://app.catsco.cn");
+assert.strictEqual(UI.resolveSignInOrigin("catsco.cn", "https://custom.example"), "https://app.catsco.cn");
+assert.strictEqual(UI.resolveSignInOrigin("artifacts.custom.example", "https://login.custom.example/ignored"), "https://login.custom.example");
+assert.strictEqual(UI.resolveSignInOrigin("artifacts.custom.example", "javascript:alert(1)"), "https://app.catsco.cc");
+assert.strictEqual(UI.resolveSignInOrigin("artifacts.custom.example", ""), "https://app.catsco.cc");
+
+assert.strictEqual(UI.shouldShowSignInCTA({ authenticated: false, devMode: false }), true);
+assert.strictEqual(UI.shouldShowSignInCTA({ authenticated: true, devMode: false }), false);
+assert.strictEqual(UI.shouldShowSignInCTA({ authenticated: false, devMode: true }), false);
+assert.strictEqual(UI.shouldShowSignInCTA({ authenticated: true, devMode: true }), false);
+`
+	cmd := exec.Command(nodeBin, "-e", verifyScript, filepath.Join(tmpDir, "common.js"))
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("common.js sign-in behavior check failed: %v\n%s", err, string(out))
 	}
 }

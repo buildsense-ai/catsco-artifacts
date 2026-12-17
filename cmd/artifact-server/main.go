@@ -45,6 +45,7 @@ func main() {
 		publicBaseURL   = flag.String("public-base-url", envOrDefault("ARTIFACT_PUBLIC_BASE_URL", ""), "optional public base URL for control-plane and Git Smart HTTP URLs")
 		handoffSecret   = flag.String("handoff-secret", envOrDefault("ARTIFACT_HANDOFF_SECRET", ""), "shared HMAC secret for cross-domain handoff_code SSO and catsco_app_session cookies")
 		handoffURL      = flag.String("handoff-url", envOrDefault("ARTIFACT_HANDOFF_URL", ""), "optional main-site handoff URL for unauthenticated private/friends browser visits")
+		cliDownloadsDir = flag.String("cli-downloads-dir", envOrDefault("ARTIFACT_CLI_DOWNLOADS_DIR", ""), "optional directory of platform artifact-cli binaries served read-only at GET /dl/{filename}")
 		runtimeMode      = flag.String("runtime", envOrDefault("ARTIFACT_RUNTIME", "docker"), "dynamic Artifact runtime driver: docker or none")
 		dockerStorageOpt = flag.String("docker-storage-opt", envOrDefault("ARTIFACT_DOCKER_STORAGE_OPT", ""), "optional Docker --storage-opt size cap (e.g. 512m on xfs+pquota)")
 		dataQuotaBytes   = flag.Int64("data-quota-bytes", envInt64OrDefault("ARTIFACT_DATA_QUOTA_BYTES", 1<<30), "persistent /data volume quota per Artifact in bytes (default 1 GiB)")
@@ -187,8 +188,9 @@ func main() {
 		Scheme:        *scheme,
 		PublicPort:    derivedPublicPort,
 		PublicBaseURL: *publicBaseURL,
-		HandoffSecret: *handoffSecret,
-		HandoffURL:    *handoffURL,
+		HandoffSecret:   *handoffSecret,
+		HandoffURL:      *handoffURL,
+		CLIDownloadsDir: *cliDownloadsDir,
 	})
 
 	httpSrv := &http.Server{
