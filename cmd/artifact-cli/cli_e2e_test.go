@@ -133,14 +133,18 @@ func (d *stubRuntimeDriver) Status(artifactID, releaseID string) (runtime.Instan
 func (d *stubRuntimeDriver) Close() error { return nil }
 
 type cliTestEnv struct {
-	t      *testing.T
-	srv    *httptest.Server
-	driver runtime.Driver
+	t             *testing.T
+	srv           *httptest.Server
+	driver        runtime.Driver
+	homeDir       string
+	xdgConfigHome string
 }
 
 func newCLITestEnv(t *testing.T, driver runtime.Driver) *cliTestEnv {
 	t.Helper()
 	dataDir := t.TempDir()
+	homeDir := t.TempDir()
+	xdgConfigHome := filepath.Join(homeDir, "xdg")
 	st, err := store.OpenSQLite(filepath.Join(dataDir, "test.db"))
 	if err != nil {
 		t.Fatalf("open sqlite store: %v", err)
@@ -175,9 +179,11 @@ func newCLITestEnv(t *testing.T, driver runtime.Driver) *cliTestEnv {
 	t.Cleanup(srv.Close)
 
 	return &cliTestEnv{
-		t:      t,
-		srv:    srv,
-		driver: driver,
+		t:             t,
+		srv:           srv,
+		driver:        driver,
+		homeDir:       homeDir,
+		xdgConfigHome: xdgConfigHome,
 	}
 }
 
@@ -187,14 +193,48 @@ type cliResult struct {
 	Stderr   string
 }
 
+func (e *cliTestEnv) buildCLIEnv(envVars map[string]string) []string {
+	stripped := map[string]bool{
+		"ARTIFACT_SERVER":     true,
+		"ARTIFACT_SERVER_URL": true,
+		"ARTIFACT_TOKEN":      true,
+		"ARTIFACT_CONFIG":     true,
+		"XDG_CONFIG_HOME":     true,
+		"HOME":                true,
+		"USERPROFILE":         true,
+	}
+	overrides := map[string]string{
+		"HOME":            e.homeDir,
+		"USERPROFILE":     e.homeDir,
+		"XDG_CONFIG_HOME": e.xdgConfigHome,
+	}
+	for k, v := range envVars {
+		stripped[strings.ToUpper(k)] = true
+		overrides[k] = v
+	}
+
+	var env []string
+	for _, entry := range os.Environ() {
+		k, _, ok := strings.Cut(entry, "=")
+		if ok && stripped[strings.ToUpper(k)] {
+			continue
+		}
+		env = append(env, entry)
+	}
+	for k, v := range overrides {
+		if v == "" && (strings.EqualFold(k, "XDG_CONFIG_HOME") || strings.EqualFold(k, "ARTIFACT_TOKEN") || strings.EqualFold(k, "ARTIFACT_SERVER") || strings.EqualFold(k, "ARTIFACT_SERVER_URL") || strings.EqualFold(k, "ARTIFACT_CONFIG")) {
+			// Explicitly unset when caller passes empty string.
+			continue
+		}
+		env = append(env, k+"="+v)
+	}
+	return env
+}
+
 func (e *cliTestEnv) runCLI(envVars map[string]string, args ...string) cliResult {
 	e.t.Helper()
 	cmd := exec.Command(cliBinaryPath, args...)
-	env := os.Environ()
-	for k, v := range envVars {
-		env = append(env, k+"="+v)
-	}
-	cmd.Env = env
+	cmd.Env = e.buildCLIEnv(envVars)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
