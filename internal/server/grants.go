@@ -90,11 +90,8 @@ func (s *Server) handleCreateOrUpdateGrant(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	mode := contract.GrantMode(strings.TrimSpace(string(req.Mode)))
-	if mode == "" {
-		mode = contract.GrantModePinnedSession
-	}
-	if err := mode.Validate(); err != nil {
+	mode, err := contract.NormalizeGrantMode(req.Mode)
+	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid_mode", err.Error())
 		return
 	}
@@ -274,8 +271,12 @@ func (s *Server) handleUpdateGrant(w http.ResponseWriter, r *http.Request) {
 		rec.Grant.Status = *req.Status
 	}
 	if req.Mode != nil {
-		mode := contract.GrantMode(strings.TrimSpace(string(*req.Mode)))
-		if err := mode.Validate(); err != nil {
+		if strings.TrimSpace(string(*req.Mode)) == "" {
+			writeError(w, http.StatusBadRequest, "invalid_mode", contract.GrantMode("").Validate().Error())
+			return
+		}
+		mode, err := contract.NormalizeGrantMode(*req.Mode)
+		if err != nil {
 			writeError(w, http.StatusBadRequest, "invalid_mode", err.Error())
 			return
 		}

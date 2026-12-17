@@ -140,18 +140,15 @@ func runLogin(ctx context.Context, args []string, opts *globalOptions, ioCfg IO)
 
 	// Two-step non-blocking finish mode: `artifact-cli login --finish <device_code>`
 	if finishSet {
-		return pollDeviceAuthAndSave(
-			ctx,
-			client,
-			strings.TrimSpace(finishCode),
-			strings.TrimSpace(label),
-			cfgPath,
-			opts,
-			ioCfg,
-			2*time.Second,
-			timeout,
-			true,
-		)
+		return pollDeviceAuthAndSave(ctx, client, opts, ioCfg, deviceAuthPollParams{
+			deviceCode:      strings.TrimSpace(finishCode),
+			fallbackLabel:   strings.TrimSpace(label),
+			cfgPath:         cfgPath,
+			initialInterval: 2 * time.Second,
+			waitLimit:       timeout,
+			skipInitialWait: true,
+			twoStepFinish:   true,
+		})
 	}
 
 	// Device Flow start (used by both `--start` and single-step blocking `login`).
@@ -201,36 +198,39 @@ func runLogin(ctx context.Context, args []string, opts *globalOptions, ioCfg IO)
 	if waitLimit <= 0 && startResp.ExpiresIn > 0 {
 		waitLimit = time.Duration(startResp.ExpiresIn) * time.Second
 	}
-	return pollDeviceAuthAndSave(
-		ctx,
-		client,
-		startResp.DeviceCode,
-		reqLabel,
-		cfgPath,
-		opts,
-		ioCfg,
-		time.Duration(startResp.Interval)*time.Second,
-		waitLimit,
-		false,
-	)
+	return pollDeviceAuthAndSave(ctx, client, opts, ioCfg, deviceAuthPollParams{
+		deviceCode:      startResp.DeviceCode,
+		fallbackLabel:   reqLabel,
+		cfgPath:         cfgPath,
+		initialInterval: time.Duration(startResp.Interval) * time.Second,
+		waitLimit:       waitLimit,
+		skipInitialWait: false,
+		twoStepFinish:   false,
+	})
+}
+
+type deviceAuthPollParams struct {
+	deviceCode      string
+	fallbackLabel   string
+	cfgPath         string
+	initialInterval time.Duration
+	waitLimit       time.Duration
+	skipInitialWait bool
+	twoStepFinish   bool
 }
 
 func pollDeviceAuthAndSave(
 	ctx context.Context,
 	client *apiClient,
-	deviceCode string,
-	fallbackLabel string,
-	cfgPath string,
 	opts *globalOptions,
 	ioCfg IO,
-	initialInterval time.Duration,
-	waitLimit time.Duration,
-	pollImmediately bool,
+	params deviceAuthPollParams,
 ) error {
-	interval := initialInterval
+	interval := params.initialInterval
 	if interval <= 0 {
 		interval = 2 * time.Second
 	}
+	waitLimit := params.waitLimit
 	if waitLimit <= 0 {
 		waitLimit = 10 * time.Minute
 	}
@@ -238,10 +238,10 @@ func pollDeviceAuthAndSave(
 
 	first := true
 	for {
-		if !first || !pollImmediately {
+		if !first || !params.skipInitialWait {
 			remaining := time.Until(deadline)
 			if remaining <= 0 {
-				if pollImmediately {
+				if params.twoStepFinish {
 					return errors.New("timed out waiting for browser approval; confirm the browser prompt and run 'artifact-cli login --finish <device_code>' again, or run 'artifact-cli login --start' to start over")
 				}
 				return errors.New("timed out waiting for browser approval; run 'artifact-cli login' to try again")
@@ -260,7 +260,7 @@ func pollDeviceAuthAndSave(
 		}
 		first = false
 
-		pollResp, err := client.PollDeviceAuth(ctx, deviceCode)
+		pollResp, err := client.PollDeviceAuth(ctx, params.deviceCode)
 		if err != nil {
 			var apiErr *APIError
 			if errors.As(err, &apiErr) {
@@ -287,9 +287,9 @@ func pollDeviceAuthAndSave(
 			}
 			finalLabel := strings.TrimSpace(pollResp.Label)
 			if finalLabel == "" {
-				finalLabel = fallbackLabel
+				finalLabel = params.fallbackLabel
 			}
-			return saveAndEmitLogin(cfgPath, opts, ioCfg, LocalConfig{
+			return saveAndEmitLogin(params.cfgPath, opts, ioCfg, LocalConfig{
 				Server:      strings.TrimRight(strings.TrimSpace(opts.serverURL), "/"),
 				Token:       pollResp.Token,
 				UserID:      pollResp.UserID,

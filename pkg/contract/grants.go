@@ -2,6 +2,7 @@ package contract
 
 import (
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -41,6 +42,19 @@ func (m GrantMode) Validate() error {
 	default:
 		return fmt.Errorf("invalid session grant mode %q: must be follow_active or pinned_session", m)
 	}
+}
+
+// NormalizeGrantMode trims whitespace, defaults an empty mode to
+// GrantModePinnedSession, and validates the resulting GrantMode.
+func NormalizeGrantMode(raw GrantMode) (GrantMode, error) {
+	mode := GrantMode(strings.TrimSpace(string(raw)))
+	if mode == "" {
+		return GrantModePinnedSession, nil
+	}
+	if err := mode.Validate(); err != nil {
+		return "", err
+	}
+	return mode, nil
 }
 
 // Default safety guardrail limits for a newly created Session Grant (ADR 0005).
@@ -180,10 +194,4 @@ type DevContextResponse struct {
 	Domain       string       `json:"domain"`
 	Scheme       string       `json:"scheme"`
 	Accounts     []DevAccount `json:"accounts,omitempty"`
-}
-
-// UIConfigResponse is the public, non-sensitive Control Plane UI configuration
-// served by GET /v1/ui/config.
-type UIConfigResponse struct {
-	SignInOrigin string `json:"sign_in_origin,omitempty"`
 }

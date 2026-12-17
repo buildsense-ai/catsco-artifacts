@@ -148,8 +148,36 @@
   }
 
   function shouldShowSignInCTA(opts) {
-    const { authenticated, devMode } = opts || {};
+    const { authenticated, devMode, whoamiLoaded } = opts || {};
+    if (whoamiLoaded === false) {
+      return false;
+    }
     return Boolean(!authenticated && !devMode);
+  }
+
+  function applySignInCTA(opts) {
+    const {
+      linkEl,
+      noticeEl,
+      authenticated,
+      devMode,
+      whoamiLoaded,
+      hostname,
+      configuredOrigin,
+    } = opts || {};
+    const show = shouldShowSignInCTA({ authenticated, devMode, whoamiLoaded });
+    const origin = resolveSignInOrigin(
+      hostname !== undefined ? hostname : (window.location && window.location.hostname) || "",
+      configuredOrigin
+    );
+    if (linkEl) {
+      linkEl.href = origin;
+      linkEl.classList.toggle("hidden", !show);
+    }
+    if (noticeEl) {
+      noticeEl.classList.toggle("hidden", !show);
+    }
+    return { show, origin };
   }
 
   async function loadUIConfig() {
@@ -180,6 +208,7 @@
     loadDevContext,
     resolveSignInOrigin,
     shouldShowSignInCTA,
+    applySignInCTA,
     loadUIConfig,
   };
 })();
