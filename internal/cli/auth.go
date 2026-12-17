@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
 	"io"
 	"net/http"
@@ -62,11 +63,15 @@ func runLogin(ctx context.Context, args []string, opts *globalOptions, ioCfg IO)
 	fs := newSubcommandFlagSet("login", opts)
 
 	var (
-		label   string
-		timeout time.Duration
+		label      string
+		timeout    time.Duration
+		startOnly  bool
+		finishCode string
 	)
 	fs.StringVar(&label, "label", "", "optional label for the minted Personal API Key")
 	fs.DurationVar(&timeout, "timeout", 0, "optional maximum time to wait for browser approval (e.g. 5m)")
+	fs.BoolVar(&startOnly, "start", false, "initiate Device Flow login, print verification details, and exit without polling")
+	fs.StringVar(&finishCode, "finish", "", "complete a previously started Device Flow login by polling the given device_code")
 
 	pos, err := parseSubcommandFlags(fs, args, opts, ioCfg, false)
 	if err != nil {
@@ -74,6 +79,29 @@ func runLogin(ctx context.Context, args []string, opts *globalOptions, ioCfg IO)
 	}
 	if len(pos) > 0 {
 		return &usageError{msg: fmt.Sprintf("unexpected extra arguments: %s", strings.Join(pos, " "))}
+	}
+
+	var finishSet bool
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "finish" {
+			finishSet = true
+		}
+	})
+
+	if startOnly && finishSet {
+		return &usageError{msg: "--start and --finish cannot be used together"}
+	}
+	if startOnly && opts.tokenSetByFlag {
+		return &usageError{msg: "--start and --token cannot be used together"}
+	}
+	if finishSet && opts.tokenSetByFlag {
+		return &usageError{msg: "--finish and --token cannot be used together"}
+	}
+	if timeout < 0 {
+		return &usageError{msg: "--timeout must not be negative"}
+	}
+	if finishSet && strings.TrimSpace(finishCode) == "" {
+		return &usageError{msg: "--finish value must not be empty"}
 	}
 
 	cfgPath, err := resolveConfigPath(opts.configPath, ioCfg.Getenv)
@@ -106,21 +134,51 @@ func runLogin(ctx context.Context, args []string, opts *globalOptions, ioCfg IO)
 		}, whoami.AuthMethod, "")
 	}
 
-	// Interactive Device Flow mode.
+	anonOpts := *opts
+	anonOpts.token = ""
+	client := newAPIClient(anonOpts)
+
+	// Two-step non-blocking finish mode: `artifact-cli login --finish <device_code>`
+	if finishSet {
+		return pollDeviceAuthAndSave(
+			ctx,
+			client,
+			strings.TrimSpace(finishCode),
+			strings.TrimSpace(label),
+			cfgPath,
+			opts,
+			ioCfg,
+			2*time.Second,
+			timeout,
+			true,
+		)
+	}
+
+	// Device Flow start (used by both `--start` and single-step blocking `login`).
 	reqLabel := strings.TrimSpace(label)
 	if reqLabel == "" {
 		reqLabel = defaultDeviceLabel()
 	}
-
-	anonOpts := *opts
-	anonOpts.token = ""
-	client := newAPIClient(anonOpts)
 
 	startResp, err := client.StartDeviceAuth(ctx, contract.DeviceStartRequest{
 		Label: reqLabel,
 	})
 	if err != nil {
 		return err
+	}
+
+	if startOnly {
+		if opts.jsonOut {
+			return writeJSONOut(ioCfg.Out, startResp)
+		}
+		fmt.Fprintln(ioCfg.Out, "Open this URL in your browser to approve CLI login:")
+		fmt.Fprintf(ioCfg.Out, "  %s\n", startResp.VerificationURL)
+		fmt.Fprintf(ioCfg.Out, "Verification code: %s\n", startResp.UserCode)
+		fmt.Fprintf(ioCfg.Out, "Device code:       %s\n", startResp.DeviceCode)
+		fmt.Fprintf(ioCfg.Out, "Expires in:        %ds\n", startResp.ExpiresIn)
+		fmt.Fprintf(ioCfg.Out, "Poll interval:     %ds\n", startResp.Interval)
+		fmt.Fprintf(ioCfg.Out, "Next step:         artifact-cli login --finish %s\n", startResp.DeviceCode)
+		return nil
 	}
 
 	if opts.jsonOut {
@@ -139,39 +197,82 @@ func runLogin(ctx context.Context, args []string, opts *globalOptions, ioCfg IO)
 		fmt.Fprintln(ioCfg.Out, "Waiting for browser approval...")
 	}
 
-	interval := time.Duration(startResp.Interval) * time.Second
+	waitLimit := timeout
+	if waitLimit <= 0 && startResp.ExpiresIn > 0 {
+		waitLimit = time.Duration(startResp.ExpiresIn) * time.Second
+	}
+	return pollDeviceAuthAndSave(
+		ctx,
+		client,
+		startResp.DeviceCode,
+		reqLabel,
+		cfgPath,
+		opts,
+		ioCfg,
+		time.Duration(startResp.Interval)*time.Second,
+		waitLimit,
+		false,
+	)
+}
+
+func pollDeviceAuthAndSave(
+	ctx context.Context,
+	client *apiClient,
+	deviceCode string,
+	fallbackLabel string,
+	cfgPath string,
+	opts *globalOptions,
+	ioCfg IO,
+	initialInterval time.Duration,
+	waitLimit time.Duration,
+	pollImmediately bool,
+) error {
+	interval := initialInterval
 	if interval <= 0 {
 		interval = 2 * time.Second
 	}
-	waitLimit := timeout
 	if waitLimit <= 0 {
-		if startResp.ExpiresIn > 0 {
-			waitLimit = time.Duration(startResp.ExpiresIn) * time.Second
-		} else {
-			waitLimit = 10 * time.Minute
-		}
+		waitLimit = 10 * time.Minute
 	}
 	deadline := time.Now().Add(waitLimit)
 
+	first := true
 	for {
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			return errors.New("timed out waiting for browser approval; run 'artifact-cli login' to try again")
+		if !first || !pollImmediately {
+			remaining := time.Until(deadline)
+			if remaining <= 0 {
+				if pollImmediately {
+					return errors.New("timed out waiting for browser approval; confirm the browser prompt and run 'artifact-cli login --finish <device_code>' again, or run 'artifact-cli login --start' to start over")
+				}
+				return errors.New("timed out waiting for browser approval; run 'artifact-cli login' to try again")
+			}
+			sleepFor := interval
+			if sleepFor > remaining {
+				sleepFor = remaining
+			}
+			timer := time.NewTimer(sleepFor)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return ctx.Err()
+			case <-timer.C:
+			}
 		}
-		sleepFor := interval
-		if sleepFor > remaining {
-			sleepFor = remaining
-		}
-		timer := time.NewTimer(sleepFor)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return ctx.Err()
-		case <-timer.C:
-		}
+		first = false
 
-		pollResp, err := client.PollDeviceAuth(ctx, startResp.DeviceCode)
+		pollResp, err := client.PollDeviceAuth(ctx, deviceCode)
 		if err != nil {
+			var apiErr *APIError
+			if errors.As(err, &apiErr) {
+				switch {
+				case apiErr.Code == "device_code_consumed":
+					apiErr.Hint = "This device code has already been used. Run 'artifact-cli login --start' (or 'artifact-cli login') to start a new login."
+				case apiErr.Code == "device_code_expired":
+					apiErr.Hint = "This device code has expired. Run 'artifact-cli login --start' (or 'artifact-cli login') to start a new login."
+				case apiErr.StatusCode == http.StatusNotFound:
+					apiErr.Hint = "Check the device_code from 'artifact-cli login --start' or run 'artifact-cli login --start' to start a new login."
+				}
+			}
 			return err
 		}
 		switch pollResp.Status {
@@ -186,7 +287,7 @@ func runLogin(ctx context.Context, args []string, opts *globalOptions, ioCfg IO)
 			}
 			finalLabel := strings.TrimSpace(pollResp.Label)
 			if finalLabel == "" {
-				finalLabel = reqLabel
+				finalLabel = fallbackLabel
 			}
 			return saveAndEmitLogin(cfgPath, opts, ioCfg, LocalConfig{
 				Server:      strings.TrimRight(strings.TrimSpace(opts.serverURL), "/"),
@@ -197,7 +298,7 @@ func runLogin(ctx context.Context, args []string, opts *globalOptions, ioCfg IO)
 				Label:       finalLabel,
 			}, contract.AuthMethodPAT, pollResp.TokenPrefix)
 		case contract.DeviceCodeStatusExpired:
-			return errors.New("device authorization expired; run 'artifact-cli login' to try again")
+			return errors.New("device authorization expired; run 'artifact-cli login --start' or 'artifact-cli login' to try again")
 		default:
 			return fmt.Errorf("unexpected device authorization status %q", pollResp.Status)
 		}
