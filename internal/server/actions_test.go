@@ -1053,3 +1053,246 @@ func TestActionErrorsDoNotLeakInternalState(t *testing.T) {
 		}
 	})
 }
+
+func TestSessionInjectionManifestValidationAndExposure(t *testing.T) {
+	h := newTestHarness(t, nil)
+
+	t.Run("exposes declared session_injection on both /access and /manifest", func(t *testing.T) {
+		art := h.createArtifact("alice-token", contract.CreateArtifactRequest{
+			Slug:       "inject-hint-app",
+			Title:      "Inject Hint App",
+			Visibility: contract.VisibilityPublic,
+		})
+		archive := makeTarGz(t, map[string]string{
+			"artifact.json": `{
+				"title": "Inject Hint App",
+				"session_injection": {
+					"enabled": true,
+					"default_mode": "follow_active",
+					"reason": "Send task updates to your active chat"
+				}
+			}`,
+			"index.html": "<h1>Inject Hint</h1>",
+		})
+		resp := h.deployRaw(art.ID, "alice-token", "application/gzip", archive)
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("deploy: expected 201, got %d: %s", resp.StatusCode, readBody(t, resp))
+		}
+		resp.Body.Close()
+
+		accessResp := h.doJSON(http.MethodGet, "/v1/apps/"+art.ID+"/access", "", nil)
+		if accessResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /access: expected 200, got %d: %s", accessResp.StatusCode, readBody(t, accessResp))
+		}
+		accessGot := decodeJSON[contract.AccessCheckResponse](t, accessResp)
+		if accessGot.SessionInjection == nil {
+			t.Fatalf("expected session_injection on /access, got nil: %+v", accessGot)
+		}
+		if !accessGot.SessionInjection.Enabled ||
+			accessGot.SessionInjection.DefaultMode != contract.GrantModeFollowActive ||
+			accessGot.SessionInjection.Reason != "Send task updates to your active chat" {
+			t.Fatalf("unexpected /access session_injection: %+v", accessGot.SessionInjection)
+		}
+
+		manifestResp := h.doJSON(http.MethodGet, "/v1/apps/"+art.ID+"/manifest", "", nil)
+		if manifestResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /manifest: expected 200, got %d: %s", manifestResp.StatusCode, readBody(t, manifestResp))
+		}
+		manifestGot := decodeJSON[contract.ArtifactManifestResponse](t, manifestResp)
+		if manifestGot.SessionInjection == nil {
+			t.Fatalf("expected session_injection on /manifest, got nil: %+v", manifestGot)
+		}
+		if !manifestGot.SessionInjection.Enabled ||
+			manifestGot.SessionInjection.DefaultMode != contract.GrantModeFollowActive ||
+			manifestGot.SessionInjection.Reason != "Send task updates to your active chat" {
+			t.Fatalf("unexpected /manifest session_injection: %+v", manifestGot.SessionInjection)
+		}
+	})
+
+	t.Run("defaults omitted session_injection.default_mode to pinned_session", func(t *testing.T) {
+		art := h.createArtifact("alice-token", contract.CreateArtifactRequest{
+			Slug:       "inject-default-mode",
+			Title:      "Default Mode App",
+			Visibility: contract.VisibilityPublic,
+		})
+		archive := makeTarGz(t, map[string]string{
+			"artifact.json": `{
+				"title": "Default Mode App",
+				"session_injection": {
+					"enabled": true
+				}
+			}`,
+			"index.html": "<h1>Default Mode</h1>",
+		})
+		resp := h.deployRaw(art.ID, "alice-token", "application/gzip", archive)
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("deploy: expected 201, got %d: %s", resp.StatusCode, readBody(t, resp))
+		}
+		resp.Body.Close()
+
+		accessResp := h.doJSON(http.MethodGet, "/v1/apps/"+art.ID+"/access", "", nil)
+		if accessResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /access: expected 200, got %d", accessResp.StatusCode)
+		}
+		accessGot := decodeJSON[contract.AccessCheckResponse](t, accessResp)
+		if accessGot.SessionInjection == nil || !accessGot.SessionInjection.Enabled || accessGot.SessionInjection.DefaultMode != contract.GrantModePinnedSession {
+			t.Fatalf("expected default_mode=pinned_session on /access, got %+v", accessGot.SessionInjection)
+		}
+
+		manifestResp := h.doJSON(http.MethodGet, "/v1/apps/"+art.ID+"/manifest", "", nil)
+		if manifestResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /manifest: expected 200, got %d", manifestResp.StatusCode)
+		}
+		manifestGot := decodeJSON[contract.ArtifactManifestResponse](t, manifestResp)
+		if manifestGot.SessionInjection == nil || !manifestGot.SessionInjection.Enabled || manifestGot.SessionInjection.DefaultMode != contract.GrantModePinnedSession {
+			t.Fatalf("expected default_mode=pinned_session on /manifest, got %+v", manifestGot.SessionInjection)
+		}
+	})
+
+	t.Run("omits session_injection cleanly when absent or before first deploy", func(t *testing.T) {
+		art := h.createArtifact("alice-token", contract.CreateArtifactRequest{
+			Slug:       "plain-display-app",
+			Title:      "Plain Display",
+			Visibility: contract.VisibilityPublic,
+		})
+
+		// Before first deploy: /access still returns 200 and omits session_injection.
+		preAccess := h.doJSON(http.MethodGet, "/v1/apps/"+art.ID+"/access", "", nil)
+		if preAccess.StatusCode != http.StatusOK {
+			t.Fatalf("pre-deploy /access: expected 200, got %d", preAccess.StatusCode)
+		}
+		var preMap map[string]any
+		if err := json.Unmarshal([]byte(readBody(t, preAccess)), &preMap); err != nil {
+			t.Fatalf("decode pre-deploy /access JSON: %v", err)
+		}
+		if _, exists := preMap["session_injection"]; exists {
+			t.Fatalf("expected session_injection to be omitted before deploy, got %v", preMap)
+		}
+
+		archive := makeTarGz(t, map[string]string{
+			"artifact.json": `{"title":"Plain Display"}`,
+			"index.html":    "<h1>Plain</h1>",
+		})
+		resp := h.deployRaw(art.ID, "alice-token", "application/gzip", archive)
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("deploy: expected 201, got %d: %s", resp.StatusCode, readBody(t, resp))
+		}
+		resp.Body.Close()
+
+		accessResp := h.doJSON(http.MethodGet, "/v1/apps/"+art.ID+"/access", "", nil)
+		if accessResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /access: expected 200, got %d", accessResp.StatusCode)
+		}
+		var accessMap map[string]any
+		if err := json.Unmarshal([]byte(readBody(t, accessResp)), &accessMap); err != nil {
+			t.Fatalf("decode /access JSON: %v", err)
+		}
+		if _, exists := accessMap["session_injection"]; exists {
+			t.Fatalf("expected session_injection to be omitted on /access when absent, got %v", accessMap)
+		}
+
+		manifestResp := h.doJSON(http.MethodGet, "/v1/apps/"+art.ID+"/manifest", "", nil)
+		if manifestResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /manifest: expected 200, got %d", manifestResp.StatusCode)
+		}
+		var manifestMap map[string]any
+		if err := json.Unmarshal([]byte(readBody(t, manifestResp)), &manifestMap); err != nil {
+			t.Fatalf("decode /manifest JSON: %v", err)
+		}
+		if _, exists := manifestMap["session_injection"]; exists {
+			t.Fatalf("expected session_injection to be omitted on /manifest when absent, got %v", manifestMap)
+		}
+	})
+
+	t.Run("does not leak session_injection on denied /access for private Artifact", func(t *testing.T) {
+		privArt := h.createArtifact("alice-token", contract.CreateArtifactRequest{
+			Slug:       "private-inject-hint",
+			Title:      "Private Inject",
+			Visibility: contract.VisibilityPrivate,
+		})
+		archive := makeTarGz(t, map[string]string{
+			"artifact.json": `{
+				"title": "Private Inject",
+				"session_injection": {
+					"enabled": true,
+					"default_mode": "follow_active",
+					"reason": "SECRET-PRIVATE-REASON"
+				}
+			}`,
+			"index.html": "<h1>Private</h1>",
+		})
+		resp := h.deployRaw(privArt.ID, "alice-token", "application/gzip", archive)
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("deploy: expected 201, got %d: %s", resp.StatusCode, readBody(t, resp))
+		}
+		resp.Body.Close()
+
+		denied := h.doJSON(http.MethodGet, "/v1/apps/"+privArt.ID+"/access", "bob-token", nil)
+		deniedBody := readBody(t, denied)
+		if denied.StatusCode != http.StatusForbidden {
+			t.Fatalf("expected 403 for non-owner on private /access, got %d: %s", denied.StatusCode, deniedBody)
+		}
+		if strings.Contains(deniedBody, "session_injection") || strings.Contains(deniedBody, "SECRET-PRIVATE-REASON") {
+			t.Fatalf("denied /access leaked session_injection details: %s", deniedBody)
+		}
+	})
+
+	t.Run("rejects invalid session_injection.default_mode at deploy and preserves previous live Release", func(t *testing.T) {
+		art := h.createArtifact("alice-token", contract.CreateArtifactRequest{
+			Slug:       "invalid-inject-mode",
+			Title:      "Invalid Mode App",
+			Visibility: contract.VisibilityPublic,
+		})
+
+		goodArchive := makeTarGz(t, map[string]string{
+			"artifact.json": `{
+				"title": "Invalid Mode App",
+				"session_injection": {
+					"enabled": true,
+					"default_mode": "pinned_session",
+					"reason": "Good v1"
+				}
+			}`,
+			"index.html": "<h1>Good v1</h1>",
+		})
+		goodResp := h.deployRaw(art.ID, "alice-token", "application/gzip", goodArchive)
+		if goodResp.StatusCode != http.StatusCreated {
+			t.Fatalf("deploy good v1: expected 201, got %d: %s", goodResp.StatusCode, readBody(t, goodResp))
+		}
+		goodDeploy := decodeJSON[contract.DeployResponse](t, goodResp)
+
+		badArchive := makeTarGz(t, map[string]string{
+			"artifact.json": `{
+				"title": "Invalid Mode App",
+				"session_injection": {
+					"enabled": true,
+					"default_mode": "broadcast_all"
+				}
+			}`,
+			"index.html": "<h1>Bad v2</h1>",
+		})
+		badResp := h.deployRaw(art.ID, "alice-token", "application/gzip", badArchive)
+		if badResp.StatusCode != http.StatusUnprocessableEntity {
+			t.Fatalf("deploy invalid default_mode: expected 422, got %d: %s", badResp.StatusCode, readBody(t, badResp))
+		}
+		errResp := decodeJSON[contract.ErrorResponse](t, badResp)
+		if errResp.Code != "validation_failed" {
+			t.Fatalf("expected validation_failed, got %+v", errResp)
+		}
+
+		// Previous healthy v1 Release remains live and untouched.
+		accessResp := h.doJSON(http.MethodGet, "/v1/apps/"+art.ID+"/access", "", nil)
+		if accessResp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /access after rejected deploy: expected 200, got %d", accessResp.StatusCode)
+		}
+		accessGot := decodeJSON[contract.AccessCheckResponse](t, accessResp)
+		if accessGot.SessionInjection == nil || accessGot.SessionInjection.Reason != "Good v1" {
+			t.Fatalf("expected live v1 session_injection to remain intact, got %+v", accessGot.SessionInjection)
+		}
+		manifestResp := h.doJSON(http.MethodGet, "/v1/apps/"+art.ID+"/manifest", "", nil)
+		manifestGot := decodeJSON[contract.ArtifactManifestResponse](t, manifestResp)
+		if manifestGot.ReleaseID != goodDeploy.Release.ID {
+			t.Fatalf("expected live release %q to remain unchanged, got %q", goodDeploy.Release.ID, manifestGot.ReleaseID)
+		}
+	})
+}

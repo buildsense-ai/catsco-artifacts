@@ -2,6 +2,8 @@ package server
 
 import (
 	"net/http"
+	"net/url"
+	"strings"
 
 	"github.com/buildsense-ai/catsco-artifacts/internal/auth"
 	"github.com/buildsense-ai/catsco-artifacts/internal/webui"
@@ -17,6 +19,11 @@ func (s *Server) registerWebUIAndDevRoutes() {
 		http.Redirect(w, r, "/ui/", http.StatusTemporaryRedirect)
 	})
 	s.api.Handle("GET /ui/", http.StripPrefix("/ui/", webui.Handler()))
+	s.api.HandleFunc("GET /v1/ui/config", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, contract.UIConfigResponse{
+			SignInOrigin: s.signInOrigin(),
+		})
+	})
 
 	// Expose local dev metadata only when local dev auth or dev inbox is active.
 	devAuth, hasDevAuth := s.cfg.Auth.(*auth.DevVerifier)
@@ -36,4 +43,20 @@ func (s *Server) registerWebUIAndDevRoutes() {
 			writeJSON(w, http.StatusOK, resp)
 		})
 	}
+}
+
+func (s *Server) signInOrigin() string {
+	raw := strings.TrimSpace(s.cfg.HandoffURL)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	scheme := strings.ToLower(strings.TrimSpace(u.Scheme))
+	if (scheme != "http" && scheme != "https") || strings.TrimSpace(u.Host) == "" {
+		return ""
+	}
+	return scheme + "://" + u.Host
 }

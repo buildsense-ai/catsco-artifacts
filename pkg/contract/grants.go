@@ -2,6 +2,7 @@ package contract
 
 import (
 	"fmt"
+	"strings"
 	"time"
 )
 
@@ -23,6 +24,39 @@ func (s GrantStatus) Validate() error {
 	}
 }
 
+// GrantMode is a passive host-platform hint indicating whether a Session Grant
+// follows the Visitor's currently active session or stays pinned to one session.
+// catsco-artifacts persists and returns GrantMode without inspecting it at injection runtime.
+type GrantMode string
+
+const (
+	GrantModeFollowActive  GrantMode = "follow_active"
+	GrantModePinnedSession GrantMode = "pinned_session"
+)
+
+// Validate checks whether GrantMode is a canonical mode value.
+func (m GrantMode) Validate() error {
+	switch m {
+	case GrantModeFollowActive, GrantModePinnedSession:
+		return nil
+	default:
+		return fmt.Errorf("invalid session grant mode %q: must be follow_active or pinned_session", m)
+	}
+}
+
+// NormalizeGrantMode trims whitespace, defaults an empty mode to
+// GrantModePinnedSession, and validates the resulting GrantMode.
+func NormalizeGrantMode(raw GrantMode) (GrantMode, error) {
+	mode := GrantMode(strings.TrimSpace(string(raw)))
+	if mode == "" {
+		return GrantModePinnedSession, nil
+	}
+	if err := mode.Validate(); err != nil {
+		return "", err
+	}
+	return mode, nil
+}
+
 // Default safety guardrail limits for a newly created Session Grant (ADR 0005).
 const (
 	DefaultGrantBurstLimit  = 5
@@ -37,6 +71,7 @@ type SessionGrant struct {
 	ArtifactID         string      `json:"artifact_id"`
 	UserID             string      `json:"user_id"`
 	Status             GrantStatus `json:"status"`
+	Mode               GrantMode   `json:"mode"`
 	TargetSessionID    string      `json:"target_session_id,omitempty"`
 	HarnessLabel       string      `json:"harness_label,omitempty"`
 	AllowCreateSession bool        `json:"allow_create_session"`
@@ -58,12 +93,14 @@ type CreateSessionGrantRequest struct {
 	HourlyLimit        *int        `json:"hourly_limit,omitempty"`
 	DailyLimit         *int        `json:"daily_limit,omitempty"`
 	Status             GrantStatus `json:"status,omitempty"`
+	Mode               GrantMode   `json:"mode,omitempty"`
 }
 
 // UpdateSessionGrantRequest is the payload for PATCH /v1/grants/{grantID}
 // and PATCH /v1/apps/{id}/grants/{grantID}.
 type UpdateSessionGrantRequest struct {
 	Status             *GrantStatus `json:"status,omitempty"`
+	Mode               *GrantMode   `json:"mode,omitempty"`
 	TargetSessionID    *string      `json:"target_session_id,omitempty"`
 	HarnessLabel       *string      `json:"harness_label,omitempty"`
 	AllowCreateSession *bool        `json:"allow_create_session,omitempty"`

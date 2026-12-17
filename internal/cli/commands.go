@@ -420,6 +420,17 @@ func printInspectText(w io.Writer, m contract.ArtifactManifestResponse) {
 		fmt.Fprintf(w, "URL:         %s\n", m.URL)
 	}
 
+	if m.SessionInjection != nil {
+		fmt.Fprintln(w, "\nSession Injection (session_injection):")
+		fmt.Fprintf(w, "  enabled:      %t\n", m.SessionInjection.Enabled)
+		if m.SessionInjection.DefaultMode != "" {
+			fmt.Fprintf(w, "  default_mode: %s\n", m.SessionInjection.DefaultMode)
+		}
+		if reason := strings.TrimSpace(m.SessionInjection.Reason); reason != "" {
+			fmt.Fprintf(w, "  reason:       %s\n", reason)
+		}
+	}
+
 	fmt.Fprintln(w, "\nActions:")
 	if len(m.Actions) == 0 {
 		fmt.Fprintln(w, "  (none declared)")

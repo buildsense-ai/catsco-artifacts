@@ -56,6 +56,7 @@ CREATE TABLE IF NOT EXISTS session_grants (
 	user_id TEXT NOT NULL,
 	grant_token_enc TEXT NOT NULL,
 	status TEXT NOT NULL DEFAULT 'active',
+	mode TEXT NOT NULL DEFAULT 'pinned_session',
 	target_session_id TEXT NOT NULL DEFAULT '',
 	harness_label TEXT NOT NULL DEFAULT '',
 	allow_create_session INTEGER NOT NULL DEFAULT 1,
@@ -183,8 +184,51 @@ func OpenSQLiteWithOptions(path string, opts Options) (*SQLiteStore, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("init schema: %w", err)
 	}
+	if err := migrateSchema(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate schema: %w", err)
+	}
 
 	return &SQLiteStore{db: db, cipher: cipher}, nil
+}
+
+func migrateSchema(db *sql.DB) error {
+	hasMode, err := tableHasColumn(db, "session_grants", "mode")
+	if err != nil {
+		return fmt.Errorf("inspect session_grants columns: %w", err)
+	}
+	if !hasMode {
+		if _, err := db.Exec(`ALTER TABLE session_grants ADD COLUMN mode TEXT NOT NULL DEFAULT 'pinned_session'`); err != nil {
+			return fmt.Errorf("add session_grants.mode column: %w", err)
+		}
+	}
+	return nil
+}
+
+func tableHasColumn(db *sql.DB, tableName, colName string) (bool, error) {
+	rows, err := db.Query(fmt.Sprintf("PRAGMA table_info(%s);", tableName))
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var (
+			cid       int
+			name      string
+			colType   string
+			notNull   int
+			dfltValue sql.NullString
+			pk        int
+		)
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dfltValue, &pk); err != nil {
+			return false, err
+		}
+		if strings.EqualFold(name, colName) {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 // Close closes the underlying SQLite database handle.
@@ -507,6 +551,11 @@ func (s *SQLiteStore) UpsertSessionGrant(ctx context.Context, rec SessionGrantRe
 	if rec.Grant.Status == "" {
 		rec.Grant.Status = contract.GrantStatusActive
 	}
+	mode, err := contract.NormalizeGrantMode(rec.Grant.Mode)
+	if err != nil {
+		return SessionGrantRecord{}, false, err
+	}
+	rec.Grant.Mode = mode
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -527,15 +576,16 @@ func (s *SQLiteStore) UpsertSessionGrant(ctx context.Context, rec SessionGrantRe
 	if created {
 		_, err = tx.ExecContext(ctx, `
 			INSERT INTO session_grants (
-				id, artifact_id, user_id, grant_token_enc, status,
+				id, artifact_id, user_id, grant_token_enc, status, mode,
 				target_session_id, harness_label, allow_create_session,
 				burst_limit, hourly_limit, daily_limit, created_at, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			rec.Grant.ID,
 			rec.Grant.ArtifactID,
 			rec.Grant.UserID,
 			encToken,
 			string(rec.Grant.Status),
+			string(rec.Grant.Mode),
 			rec.Grant.TargetSessionID,
 			rec.Grant.HarnessLabel,
 			boolToInt(rec.Grant.AllowCreateSession),
@@ -552,11 +602,12 @@ func (s *SQLiteStore) UpsertSessionGrant(ctx context.Context, rec SessionGrantRe
 	} else {
 		_, err = tx.ExecContext(ctx, `
 			UPDATE session_grants
-			SET grant_token_enc = ?, status = ?, target_session_id = ?, harness_label = ?,
+			SET grant_token_enc = ?, status = ?, mode = ?, target_session_id = ?, harness_label = ?,
 			    allow_create_session = ?, burst_limit = ?, hourly_limit = ?, daily_limit = ?, updated_at = ?
 			WHERE id = ?`,
 			encToken,
 			string(rec.Grant.Status),
+			string(rec.Grant.Mode),
 			rec.Grant.TargetSessionID,
 			rec.Grant.HarnessLabel,
 			boolToInt(rec.Grant.AllowCreateSession),
@@ -572,7 +623,7 @@ func (s *SQLiteStore) UpsertSessionGrant(ctx context.Context, rec SessionGrantRe
 	}
 
 	out, err := s.scanSessionGrant(tx.QueryRowContext(ctx, `
-		SELECT id, artifact_id, user_id, grant_token_enc, status,
+		SELECT id, artifact_id, user_id, grant_token_enc, status, mode,
 		       target_session_id, harness_label, allow_create_session,
 		       burst_limit, hourly_limit, daily_limit, created_at, updated_at
 		FROM session_grants WHERE id = ?`, existingID))
@@ -587,7 +638,7 @@ func (s *SQLiteStore) UpsertSessionGrant(ctx context.Context, rec SessionGrantRe
 
 func (s *SQLiteStore) GetSessionGrantByID(ctx context.Context, grantID string) (SessionGrantRecord, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, artifact_id, user_id, grant_token_enc, status,
+		SELECT id, artifact_id, user_id, grant_token_enc, status, mode,
 		       target_session_id, harness_label, allow_create_session,
 		       burst_limit, hourly_limit, daily_limit, created_at, updated_at
 		FROM session_grants WHERE id = ?`, grantID)
@@ -596,7 +647,7 @@ func (s *SQLiteStore) GetSessionGrantByID(ctx context.Context, grantID string) (
 
 func (s *SQLiteStore) GetSessionGrantByArtifactAndUser(ctx context.Context, artifactID, userID string) (SessionGrantRecord, error) {
 	row := s.db.QueryRowContext(ctx, `
-		SELECT id, artifact_id, user_id, grant_token_enc, status,
+		SELECT id, artifact_id, user_id, grant_token_enc, status, mode,
 		       target_session_id, harness_label, allow_create_session,
 		       burst_limit, hourly_limit, daily_limit, created_at, updated_at
 		FROM session_grants WHERE artifact_id = ? AND user_id = ?`, artifactID, userID)
@@ -616,7 +667,7 @@ func (s *SQLiteStore) ListSessionGrants(ctx context.Context, filter GrantFilter)
 	}
 
 	query := `
-		SELECT id, artifact_id, user_id, grant_token_enc, status,
+		SELECT id, artifact_id, user_id, grant_token_enc, status, mode,
 		       target_session_id, harness_label, allow_create_session,
 		       burst_limit, hourly_limit, daily_limit, created_at, updated_at
 		FROM session_grants`
@@ -647,10 +698,12 @@ func (s *SQLiteStore) ListSessionGrants(ctx context.Context, filter GrantFilter)
 
 func (s *SQLiteStore) UpdateSessionGrant(ctx context.Context, rec SessionGrantRecord) (SessionGrantRecord, error) {
 	rec.Grant.UpdatedAt = time.Now().UTC()
-	var (
-		res sql.Result
-		err error
-	)
+	mode, err := contract.NormalizeGrantMode(rec.Grant.Mode)
+	if err != nil {
+		return SessionGrantRecord{}, err
+	}
+	rec.Grant.Mode = mode
+	var res sql.Result
 	if rec.GrantToken != "" {
 		encToken, encErr := s.cipher.Encrypt(rec.GrantToken)
 		if encErr != nil {
@@ -658,11 +711,12 @@ func (s *SQLiteStore) UpdateSessionGrant(ctx context.Context, rec SessionGrantRe
 		}
 		res, err = s.db.ExecContext(ctx, `
 			UPDATE session_grants
-			SET grant_token_enc = ?, status = ?, target_session_id = ?, harness_label = ?,
+			SET grant_token_enc = ?, status = ?, mode = ?, target_session_id = ?, harness_label = ?,
 			    allow_create_session = ?, burst_limit = ?, hourly_limit = ?, daily_limit = ?, updated_at = ?
 			WHERE id = ?`,
 			encToken,
 			string(rec.Grant.Status),
+			string(rec.Grant.Mode),
 			rec.Grant.TargetSessionID,
 			rec.Grant.HarnessLabel,
 			boolToInt(rec.Grant.AllowCreateSession),
@@ -675,10 +729,11 @@ func (s *SQLiteStore) UpdateSessionGrant(ctx context.Context, rec SessionGrantRe
 	} else {
 		res, err = s.db.ExecContext(ctx, `
 			UPDATE session_grants
-			SET status = ?, target_session_id = ?, harness_label = ?,
+			SET status = ?, mode = ?, target_session_id = ?, harness_label = ?,
 			    allow_create_session = ?, burst_limit = ?, hourly_limit = ?, daily_limit = ?, updated_at = ?
 			WHERE id = ?`,
 			string(rec.Grant.Status),
+			string(rec.Grant.Mode),
 			rec.Grant.TargetSessionID,
 			rec.Grant.HarnessLabel,
 			boolToInt(rec.Grant.AllowCreateSession),
@@ -837,6 +892,7 @@ func (s *SQLiteStore) scanSessionGrant(row rowScanner) (SessionGrantRecord, erro
 		rec         SessionGrantRecord
 		encToken    string
 		status      string
+		mode        string
 		allowCreate int
 		createdAt   string
 		updatedAt   string
@@ -847,6 +903,7 @@ func (s *SQLiteStore) scanSessionGrant(row rowScanner) (SessionGrantRecord, erro
 		&rec.Grant.UserID,
 		&encToken,
 		&status,
+		&mode,
 		&rec.Grant.TargetSessionID,
 		&rec.Grant.HarnessLabel,
 		&allowCreate,
@@ -868,6 +925,11 @@ func (s *SQLiteStore) scanSessionGrant(row rowScanner) (SessionGrantRecord, erro
 	}
 	rec.GrantToken = plainToken
 	rec.Grant.Status = contract.GrantStatus(status)
+	parsedMode, err := contract.NormalizeGrantMode(contract.GrantMode(mode))
+	if err != nil {
+		return SessionGrantRecord{}, fmt.Errorf("scan session grant: %w", err)
+	}
+	rec.Grant.Mode = parsedMode
 	rec.Grant.AllowCreateSession = allowCreate != 0
 	rec.Grant.CreatedAt, _ = time.Parse(time.RFC3339Nano, createdAt)
 	rec.Grant.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updatedAt)

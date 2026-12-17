@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -535,5 +537,402 @@ func TestSubdomainDevLoginHandoffAndProdIsolation(t *testing.T) {
 	_ = prodResp.Body.Close()
 	if prodResp.StatusCode != http.StatusUnauthorized || len(prodResp.Cookies()) != 0 {
 		t.Fatalf("expected production server to reject /__catsco_dev_login with 401 and no cookies, got %d cookies=%v", prodResp.StatusCode, prodResp.Cookies())
+	}
+}
+
+func TestControlPlaneUIConfigSignInOrigin(t *testing.T) {
+	t.Run("exposes sanitized scheme+host origin from HandoffURL without leaking path, query, or secrets", func(t *testing.T) {
+		dataDir := t.TempDir()
+		st, err := store.OpenSQLite(filepath.Join(dataDir, "ui-cfg.db"))
+		if err != nil {
+			t.Fatalf("OpenSQLite: %v", err)
+		}
+		t.Cleanup(func() { _ = st.Close() })
+
+		const secretVal = "super-secret-handoff-key-never-leak"
+		ts := httptest.NewServer(server.New(server.Config{
+			Store:         st,
+			Auth:          prodOnlyVerifier{},
+			Pipeline:      release.NewPipeline(release.Config{Store: st, DataDir: dataDir}),
+			Domain:        "catsco.cc",
+			Scheme:        "https",
+			HandoffSecret: secretVal,
+			HandoffURL:    "https://login.custom.example:8443/auth/artifact-handoff?token=secret-query",
+		}))
+		t.Cleanup(ts.Close)
+
+		resp, err := http.Get(ts.URL + "/v1/ui/config")
+		if err != nil {
+			t.Fatalf("GET /v1/ui/config: %v", err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /v1/ui/config status = %d, want 200", resp.StatusCode)
+		}
+		body := string(raw)
+		for _, forbidden := range []string{secretVal, "artifact-handoff", "secret-query"} {
+			if strings.Contains(body, forbidden) {
+				t.Fatalf("GET /v1/ui/config leaked sensitive/path data %q in %s", forbidden, body)
+			}
+		}
+		var cfg contract.UIConfigResponse
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			t.Fatalf("decode UIConfigResponse: %v", err)
+		}
+		if cfg.SignInOrigin != "https://login.custom.example:8443" {
+			t.Fatalf("sign_in_origin = %q, want %q", cfg.SignInOrigin, "https://login.custom.example:8443")
+		}
+	})
+
+	t.Run("returns empty sign_in_origin when HandoffURL is unset", func(t *testing.T) {
+		h := newTestHarness(t, nil)
+		resp, err := h.client.Get(h.srv.URL + "/v1/ui/config")
+		if err != nil {
+			t.Fatalf("GET /v1/ui/config: %v", err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /v1/ui/config status = %d, want 200", resp.StatusCode)
+		}
+		var cfg contract.UIConfigResponse
+		if err := json.NewDecoder(resp.Body).Decode(&cfg); err != nil {
+			t.Fatalf("decode UIConfigResponse: %v", err)
+		}
+		if cfg.SignInOrigin != "" {
+			t.Fatalf("sign_in_origin = %q, want empty", cfg.SignInOrigin)
+		}
+	})
+}
+
+func TestControlPlaneAnonymousSignInCTAAndJSValidity(t *testing.T) {
+	h := newTestHarness(t, nil)
+
+	fetchText := func(path string) string {
+		t.Helper()
+		resp, err := h.client.Get(h.srv.URL + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		raw, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET %s status = %d, want 200", path, resp.StatusCode)
+		}
+		return string(raw)
+	}
+
+	indexHTML := fetchText("/")
+	for _, marker := range []string{`id="catscompany-signin-link"`, `id="signin-notice"`} {
+		if !strings.Contains(indexHTML, marker) {
+			t.Fatalf("GET / HTML missing anonymous sign-in marker %q", marker)
+		}
+	}
+
+	cliAuthHTML := fetchText("/cli-auth")
+	for _, marker := range []string{`id="catscompany-signin-link"`, `id="signin-notice"`, `data-i18n="signin_domain_note"`} {
+		if !strings.Contains(cliAuthHTML, marker) {
+			t.Fatalf("GET /cli-auth HTML missing anonymous sign-in marker %q", marker)
+		}
+	}
+
+	commonJS := fetchText("/ui/common.js")
+	appJS := fetchText("/ui/app.js")
+	cliAuthJS := fetchText("/ui/cli-auth.js")
+
+	for _, marker := range []string{
+		"resolveSignInOrigin",
+		"shouldShowSignInCTA",
+		"applySignInCTA",
+		"https://app.catsco.cc",
+		"https://app.catsco.cn",
+		"/v1/ui/config",
+	} {
+		if !strings.Contains(commonJS, marker) {
+			t.Fatalf("/ui/common.js missing expected marker %q", marker)
+		}
+	}
+
+	for _, marker := range []string{
+		"登录 CatsCompany",
+		"Sign in via CatsCompany",
+		"app.catsco.cc",
+		"app.catsco.cn",
+		"catscompany-signin-link",
+		"signin-notice",
+		"applySignInCTA",
+	} {
+		if !strings.Contains(appJS, marker) {
+			t.Fatalf("/ui/app.js missing expected sign-in CTA/note marker %q", marker)
+		}
+		if !strings.Contains(cliAuthJS, marker) {
+			t.Fatalf("/ui/cli-auth.js missing expected sign-in CTA/note marker %q", marker)
+		}
+	}
+
+	nodeBin, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("node not installed; skipping JS syntax and behavioral evaluation")
+	}
+
+	tmpDir := t.TempDir()
+	for name, content := range map[string]string{
+		"common.js":   commonJS,
+		"app.js":      appJS,
+		"cli-auth.js": cliAuthJS,
+	} {
+		p := filepath.Join(tmpDir, name)
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		cmd := exec.Command(nodeBin, "--check", p)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("node --check %s failed: %v\n%s", name, err, string(out))
+		}
+	}
+
+	// Behavioral verification of common.js, app.js, and cli-auth.js sign-in CTA logic.
+	verifyScript := `
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const commonCode = fs.readFileSync(process.argv[1], "utf8");
+const appCode = fs.readFileSync(process.argv[2], "utf8");
+const cliAuthCode = fs.readFileSync(process.argv[3], "utf8");
+
+function makeClassList(initial = []) {
+  const set = new Set(initial);
+  return {
+    add: (...cls) => cls.forEach((c) => set.add(c)),
+    remove: (...cls) => cls.forEach((c) => set.delete(c)),
+    contains: (c) => set.has(c),
+    toggle: (c, force) => {
+      if (force === undefined) {
+        if (set.has(c)) set.delete(c);
+        else set.add(c);
+      } else if (force) {
+        set.add(c);
+      } else {
+        set.delete(c);
+      }
+      return set.has(c);
+    },
+  };
+}
+
+function makeEl(id, initialClasses = []) {
+  return {
+    id,
+    href: "",
+    value: "",
+    textContent: "",
+    innerHTML: "",
+    checked: false,
+    disabled: false,
+    className: "",
+    dataset: {},
+    options: [],
+    classList: makeClassList(initialClasses),
+    addEventListener: () => {},
+    setAttribute: () => {},
+    appendChild: () => {},
+    querySelectorAll: () => [],
+    reset: () => {},
+  };
+}
+
+// 1. Unit checks for common.js helpers.
+{
+  const sandbox = {
+    URL,
+    window: { location: { hostname: "artifacts.catsco.cc" } },
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    document: { documentElement: {}, cookie: "", querySelectorAll: () => [] },
+  };
+  vm.runInNewContext(commonCode, sandbox);
+  const UI = sandbox.window.CatscoUI;
+
+  assert.strictEqual(UI.resolveSignInOrigin("artifacts.catsco.cc", ""), "https://app.catsco.cc");
+  assert.strictEqual(UI.resolveSignInOrigin("artifacts.catsco.cn", ""), "https://app.catsco.cn");
+  assert.strictEqual(UI.resolveSignInOrigin("artifacts.catsco.cn", "https://app.catsco.cc"), "https://app.catsco.cn");
+  assert.strictEqual(UI.resolveSignInOrigin("catsco.cn", "https://custom.example"), "https://app.catsco.cn");
+  assert.strictEqual(UI.resolveSignInOrigin("artifacts.custom.example", "https://login.custom.example/ignored"), "https://login.custom.example");
+  assert.strictEqual(UI.resolveSignInOrigin("artifacts.custom.example", "javascript:alert(1)"), "https://app.catsco.cc");
+  assert.strictEqual(UI.resolveSignInOrigin("artifacts.custom.example", ""), "https://app.catsco.cc");
+
+  assert.strictEqual(UI.shouldShowSignInCTA({ authenticated: false, devMode: false }), true);
+  assert.strictEqual(UI.shouldShowSignInCTA({ authenticated: false, devMode: false, whoamiLoaded: false }), false);
+  assert.strictEqual(UI.shouldShowSignInCTA({ authenticated: false, devMode: false, whoamiLoaded: true }), true);
+  assert.strictEqual(UI.shouldShowSignInCTA({ authenticated: true, devMode: false, whoamiLoaded: true }), false);
+  assert.strictEqual(UI.shouldShowSignInCTA({ authenticated: false, devMode: true, whoamiLoaded: true }), false);
+
+  const linkEl = makeEl("catscompany-signin-link", ["hidden"]);
+  const noticeEl = makeEl("signin-notice", ["hidden"]);
+  UI.applySignInCTA({
+    linkEl,
+    noticeEl,
+    authenticated: false,
+    devMode: false,
+    whoamiLoaded: false,
+    hostname: "artifacts.catsco.cn",
+    configuredOrigin: "",
+  });
+  assert.strictEqual(linkEl.classList.contains("hidden"), true);
+  assert.strictEqual(noticeEl.classList.contains("hidden"), true);
+
+  UI.applySignInCTA({
+    linkEl,
+    noticeEl,
+    authenticated: false,
+    devMode: false,
+    whoamiLoaded: true,
+    hostname: "artifacts.catsco.cn",
+    configuredOrigin: "",
+  });
+  assert.strictEqual(linkEl.href, "https://app.catsco.cn");
+  assert.strictEqual(linkEl.classList.contains("hidden"), false);
+  assert.strictEqual(noticeEl.classList.contains("hidden"), false);
+}
+
+function makeJSONResponse(status, data) {
+  const text = JSON.stringify(data);
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    json: async () => data,
+    text: async () => text,
+  };
+}
+
+async function flushMicrotasks() {
+  for (let i = 0; i < 15; i++) {
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+}
+
+function runPage(scriptCode, opts) {
+  const elements = new Map();
+  const getEl = (id) => {
+    if (!elements.has(id)) {
+      const hiddenByDefault = id === "catscompany-signin-link" || id === "signin-notice" || id === "dev-badge" || id === "dev-account-control";
+      elements.set(id, makeEl(id, hiddenByDefault ? ["hidden"] : []));
+    }
+    return elements.get(id);
+  };
+  const storage = new Map();
+  if (opts.storedToken) storage.set("catsco_ui_token", opts.storedToken);
+
+  const sandbox = {
+    URL,
+    URLSearchParams,
+    setTimeout,
+    clearTimeout,
+    window: {
+      location: { hostname: opts.hostname || "artifacts.catsco.cc", search: opts.search || "" },
+    },
+    localStorage: {
+      getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+      setItem: (k, v) => storage.set(k, String(v)),
+      removeItem: (k) => storage.delete(k),
+    },
+    document: {
+      documentElement: {},
+      title: "",
+      cookie: "",
+      getElementById: (id) => getEl(id),
+      querySelectorAll: () => [],
+      createElement: () => makeEl("dynamic"),
+    },
+    fetch: opts.fetch,
+  };
+  vm.runInNewContext(commonCode, sandbox);
+  vm.runInNewContext(scriptCode, sandbox);
+  return { getEl };
+}
+
+(async () => {
+  // 2. app.js: cookie-authenticated user must NEVER see pre-whoami flash of CTA or notice.
+  {
+    let resolveWhoAmI;
+    const whoamiPromise = new Promise((r) => { resolveWhoAmI = r; });
+    const { getEl } = runPage(appCode, {
+      hostname: "artifacts.catsco.cc",
+      storedToken: "",
+      fetch: async (url) => {
+        if (url === "/v1/dev/context") return makeJSONResponse(404, { error: "not found" });
+        if (url === "/v1/ui/config") return makeJSONResponse(200, { sign_in_origin: "" });
+        if (url === "/v1/whoami") return whoamiPromise;
+        if (url.startsWith("/v1/apps")) return makeJSONResponse(200, { artifacts: [] });
+        return makeJSONResponse(200, {});
+      },
+    });
+    await flushMicrotasks();
+    // Before /v1/whoami resolves, both CTA and notice must remain hidden (no flash).
+    assert.strictEqual(getEl("catscompany-signin-link").classList.contains("hidden"), true, "CTA flashed before whoami resolved");
+    assert.strictEqual(getEl("signin-notice").classList.contains("hidden"), true, "signin-notice flashed before whoami resolved");
+
+    resolveWhoAmI(makeJSONResponse(200, { authenticated: true, user_id: "u1", display_name: "Alice" }));
+    await flushMicrotasks();
+    assert.strictEqual(getEl("catscompany-signin-link").classList.contains("hidden"), true, "CTA shown for cookie-authenticated user");
+    assert.strictEqual(getEl("signin-notice").classList.contains("hidden"), true, "signin-notice shown for cookie-authenticated user");
+  }
+
+  // 3. app.js: expired/revoked localStorage token must still show CTA and #signin-notice once whoami fails/returns unauthenticated.
+  {
+    const { getEl } = runPage(appCode, {
+      hostname: "artifacts.catsco.cn",
+      storedToken: "revoked-localstorage-token",
+      fetch: async (url) => {
+        if (url === "/v1/dev/context") return makeJSONResponse(404, { error: "not found" });
+        if (url === "/v1/ui/config") return makeJSONResponse(200, { sign_in_origin: "" });
+        if (url === "/v1/whoami") return makeJSONResponse(401, { error: "unauthorized" });
+        if (url.startsWith("/v1/apps")) return makeJSONResponse(200, { artifacts: [] });
+        return makeJSONResponse(200, {});
+      },
+    });
+    await flushMicrotasks();
+    assert.strictEqual(getEl("catscompany-signin-link").classList.contains("hidden"), false, "CTA hidden despite revoked localStorage token");
+    assert.strictEqual(getEl("signin-notice").classList.contains("hidden"), false, "signin-notice hidden despite revoked localStorage token");
+    assert.strictEqual(getEl("catscompany-signin-link").href, "https://app.catsco.cn");
+  }
+
+  // 4. cli-auth.js: toggles both CTA and #signin-notice without pre-whoami flash.
+  {
+    let resolveWhoAmI;
+    const whoamiPromise = new Promise((r) => { resolveWhoAmI = r; });
+    const { getEl } = runPage(cliAuthCode, {
+      hostname: "artifacts.catsco.cn",
+      storedToken: "revoked-token",
+      fetch: async (url) => {
+        if (url === "/v1/dev/context") return makeJSONResponse(404, { error: "not found" });
+        if (url === "/v1/ui/config") return makeJSONResponse(200, { sign_in_origin: "" });
+        if (url === "/v1/whoami") return whoamiPromise;
+        return makeJSONResponse(200, {});
+      },
+    });
+    await flushMicrotasks();
+    assert.strictEqual(getEl("catscompany-signin-link").classList.contains("hidden"), true, "cli-auth CTA flashed before whoami");
+    assert.strictEqual(getEl("signin-notice").classList.contains("hidden"), true, "cli-auth notice flashed before whoami");
+
+    resolveWhoAmI(makeJSONResponse(401, { error: "unauthorized" }));
+    await flushMicrotasks();
+    assert.strictEqual(getEl("catscompany-signin-link").classList.contains("hidden"), false, "cli-auth CTA should be visible when unauthenticated");
+    assert.strictEqual(getEl("signin-notice").classList.contains("hidden"), false, "cli-auth signin-notice should be visible when unauthenticated");
+    assert.strictEqual(getEl("catscompany-signin-link").href, "https://app.catsco.cn");
+  }
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+`
+	cmd := exec.Command(nodeBin, "-e", verifyScript,
+		filepath.Join(tmpDir, "common.js"),
+		filepath.Join(tmpDir, "app.js"),
+		filepath.Join(tmpDir, "cli-auth.js"),
+	)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("webui sign-in behavior check failed: %v\n%s", err, string(out))
 	}
 }

@@ -12,6 +12,8 @@
       switch_account_title: "切换本地模拟 Visitor 账号",
       token_placeholder: "Bearer token（可选）",
       apply: "应用",
+      signin_catscompany: "登录 CatsCompany",
+      signin_domain_note: "提示：app.catsco.cc 与 app.catsco.cn 的登录 Cookie 相互隔离。若已在另一域名登录，请切换到对应域名的控制台（artifacts.catsco.cc / artifacts.catsco.cn）或在当前域名登录 CatsCompany。",
       refresh: "刷新",
       reload: "重新加载",
       tab_artifacts: "Artifacts",
@@ -168,6 +170,8 @@
       switch_account_title: "Switch simulated Visitor account",
       token_placeholder: "Bearer token (optional)",
       apply: "Apply",
+      signin_catscompany: "Sign in via CatsCompany",
+      signin_domain_note: "Note: Login cookies are isolated between app.catsco.cc and app.catsco.cn. If you signed in on the other domain, open the matching Control Plane (artifacts.catsco.cc / artifacts.catsco.cn) or sign in on this domain.",
       refresh: "Refresh",
       reload: "Reload",
       tab_artifacts: "Artifacts",
@@ -321,7 +325,9 @@
   const state = {
     lang: UI.initialLang(),
     devContext: null,
+    uiConfig: { sign_in_origin: "" },
     whoami: null,
+    whoamiLoaded: false,
     token: UI.loadToken(),
     activeTab: "artifacts",
     filterMine: false,
@@ -345,6 +351,8 @@
     manualTokenControl: document.getElementById("manual-token-control"),
     tokenInput: document.getElementById("token-input"),
     tokenApplyBtn: document.getElementById("token-apply-btn"),
+    catscompanySignInLink: document.getElementById("catscompany-signin-link"),
+    signinNotice: document.getElementById("signin-notice"),
     langZhBtn: document.getElementById("lang-zh-btn"),
     langEnBtn: document.getElementById("lang-en-btn"),
     refreshAllBtn: document.getElementById("refresh-all-btn"),
@@ -465,6 +473,18 @@
     return Boolean(state.token || (state.whoami && state.whoami.authenticated));
   }
 
+  function renderSignInCTA() {
+    UI.applySignInCTA({
+      linkEl: els.catscompanySignInLink,
+      noticeEl: els.signinNotice,
+      authenticated: Boolean(state.whoami && state.whoami.authenticated),
+      devMode: Boolean(state.devContext && state.devContext.dev_mode),
+      whoamiLoaded: state.whoamiLoaded,
+      hostname: window.location.hostname,
+      configuredOrigin: state.uiConfig && state.uiConfig.sign_in_origin,
+    });
+  }
+
   function renderVisitorSummary() {
     const acct = currentDevAccount();
     if (acct) {
@@ -472,11 +492,12 @@
       els.visitorSummary.textContent = t("visitor_user", acct.display_name, acct.user_id, friends);
     } else if (state.whoami && state.whoami.authenticated) {
       els.visitorSummary.textContent = t("visitor_user", state.whoami.display_name || state.whoami.user_id, state.whoami.user_id, "");
-    } else if (state.token) {
+    } else if (state.token && !state.whoamiLoaded) {
       els.visitorSummary.textContent = t("visitor_token");
     } else {
       els.visitorSummary.textContent = t("visitor_anon");
     }
+    renderSignInCTA();
   }
 
   async function loadWhoAmI() {
@@ -484,6 +505,8 @@
       state.whoami = await api("GET", "/v1/whoami");
     } catch {
       state.whoami = null;
+    } finally {
+      state.whoamiLoaded = true;
     }
     renderVisitorSummary();
   }
@@ -1387,7 +1410,8 @@
     els.tokenInput.value = state.token;
     applyStaticI18n();
     bindEvents();
-    await loadDevContext();
+    const [, uiConfig] = await Promise.all([loadDevContext(), UI.loadUIConfig()]);
+    state.uiConfig = uiConfig || { sign_in_origin: "" };
     applyStaticI18n();
     renderVisitorSummary();
     await refreshAll();

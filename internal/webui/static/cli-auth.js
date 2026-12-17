@@ -9,6 +9,8 @@
       cli_auth_subtitle: "CLI 设备授权",
       local_dev: "本地开发模式",
       visitor_account: "Visitor 账号",
+      signin_catscompany: "登录 CatsCompany",
+      signin_domain_note: "提示：app.catsco.cc 与 app.catsco.cn 的登录 Cookie 相互隔离。若已在另一域名登录，请切换到对应域名的控制台（artifacts.catsco.cc / artifacts.catsco.cn）或在当前域名登录 CatsCompany。",
       back_to_console: "返回控制台",
       heading: "授权 CLI / Agent 设备",
       subheading: "核对终端显示的验证码后点击批准，系统将为当前登录账号签发一个可独立撤销的 Personal API Key。",
@@ -39,6 +41,8 @@
       cli_auth_subtitle: "CLI Device Auth",
       local_dev: "Local Dev",
       visitor_account: "Visitor account",
+      signin_catscompany: "Sign in via CatsCompany",
+      signin_domain_note: "Note: Login cookies are isolated between app.catsco.cc and app.catsco.cn. If you signed in on the other domain, open the matching Control Plane (artifacts.catsco.cc / artifacts.catsco.cn) or sign in on this domain.",
       back_to_console: "Control Plane",
       heading: "Authorize CLI / Agent Device",
       subheading: "Confirm the code shown in your terminal and click Approve to mint an independently revocable Personal API Key for your account.",
@@ -70,7 +74,9 @@
     lang: UI.initialLang(),
     token: UI.loadToken(),
     devContext: null,
+    uiConfig: { sign_in_origin: "" },
     whoami: null,
+    whoamiLoaded: false,
     approvedResult: null,
   };
 
@@ -80,6 +86,8 @@
     devBadge: document.getElementById("dev-badge"),
     devAccountControl: document.getElementById("dev-account-control"),
     accountSelect: document.getElementById("account-select"),
+    catscompanySignInLink: document.getElementById("catscompany-signin-link"),
+    signinNotice: document.getElementById("signin-notice"),
     langZhBtn: document.getElementById("lang-zh-btn"),
     langEnBtn: document.getElementById("lang-en-btn"),
     identityBox: document.getElementById("auth-identity-box"),
@@ -120,7 +128,8 @@
   }
 
   function renderIdentity() {
-    if (state.whoami && state.whoami.authenticated) {
+    const authenticated = Boolean(state.whoami && state.whoami.authenticated);
+    if (authenticated) {
       els.identityBox.className = "auth-identity-box auth-identity-ok";
       els.identityBox.textContent = t("signed_in_as", state.whoami.display_name, state.whoami.user_id);
       els.manualTokenBox.classList.add("hidden");
@@ -131,6 +140,15 @@
       els.manualTokenBox.classList.remove("hidden");
       els.approveBtn.disabled = false;
     }
+    UI.applySignInCTA({
+      linkEl: els.catscompanySignInLink,
+      noticeEl: els.signinNotice,
+      authenticated,
+      devMode: Boolean(state.devContext && state.devContext.dev_mode),
+      whoamiLoaded: state.whoamiLoaded,
+      hostname: window.location.hostname,
+      configuredOrigin: state.uiConfig && state.uiConfig.sign_in_origin,
+    });
   }
 
   async function loadDevContext() {
@@ -155,6 +173,8 @@
       }
     } catch {
       state.whoami = null;
+    } finally {
+      state.whoamiLoaded = true;
     }
     renderIdentity();
   }
@@ -246,7 +266,8 @@
     els.manualTokenInput.value = state.token;
     applyI18n();
     bindEvents();
-    await loadDevContext();
+    const [, uiConfig] = await Promise.all([loadDevContext(), UI.loadUIConfig()]);
+    state.uiConfig = uiConfig || { sign_in_origin: "" };
     await loadWhoAmI();
     applyI18n();
   }

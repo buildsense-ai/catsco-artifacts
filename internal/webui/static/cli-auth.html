@@ -23,6 +23,8 @@
           <select id="account-select" class="input input-compact"></select>
         </div>
 
+        <a id="catscompany-signin-link" href="https://app.catsco.cc" target="_blank" rel="noopener noreferrer" class="btn btn-primary btn-compact hidden" data-i18n="signin_catscompany">登录 CatsCompany</a>
+
         <div class="segmented" role="group" aria-label="Language">
           <button id="lang-zh-btn" type="button" class="seg-btn active" data-lang="zh">中文</button>
           <button id="lang-en-btn" type="button" class="seg-btn" data-lang="en">EN</button>
@@ -31,6 +33,10 @@
         <a href="/" class="btn btn-secondary btn-compact" data-i18n="back_to_console">返回控制台</a>
       </div>
     </header>
+
+    <div id="signin-notice" class="signin-notice hidden" role="note">
+      <span data-i18n="signin_domain_note">提示：app.catsco.cc 与 app.catsco.cn 的登录 Cookie 相互隔离。若已在另一域名登录，请切换到对应域名的控制台（artifacts.catsco.cc / artifacts.catsco.cn）或在当前域名登录 CatsCompany。</span>
+    </div>
 
     <main class="main-content auth-page-main">
       <section class="card auth-card">
