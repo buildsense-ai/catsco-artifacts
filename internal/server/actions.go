@@ -85,18 +85,19 @@ func (s *Server) handleGetManifest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	writeJSON(w, http.StatusOK, contract.ArtifactManifestResponse{
-		AppID:       art.ID,
-		Slug:        art.Slug,
-		Title:       art.Title,
-		Description: desc,
-		URL:         s.artifactURL(art.Slug),
-		Visibility:  art.Visibility,
-		Mode:        rel.Mode,
-		ReleaseID:   rel.ID,
-		Version:     rel.Version,
-		GuidePath:   guidePath,
-		Guide:       guideContent,
-		Actions:     actions,
+		AppID:            art.ID,
+		Slug:             art.Slug,
+		Title:            art.Title,
+		Description:      desc,
+		URL:              s.artifactURL(art.Slug),
+		Visibility:       art.Visibility,
+		Mode:             rel.Mode,
+		ReleaseID:        rel.ID,
+		Version:          rel.Version,
+		GuidePath:        guidePath,
+		Guide:            guideContent,
+		Actions:          actions,
+		SessionInjection: manifest.SessionInjection,
 	})
 }
 

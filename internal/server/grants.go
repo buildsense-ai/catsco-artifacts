@@ -90,6 +90,15 @@ func (s *Server) handleCreateOrUpdateGrant(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	mode := contract.GrantMode(strings.TrimSpace(string(req.Mode)))
+	if mode == "" {
+		mode = contract.GrantModePinnedSession
+	}
+	if err := mode.Validate(); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid_mode", err.Error())
+		return
+	}
+
 	allowCreate := true
 	if req.AllowCreateSession != nil {
 		allowCreate = *req.AllowCreateSession
@@ -128,6 +137,7 @@ func (s *Server) handleCreateOrUpdateGrant(w http.ResponseWriter, r *http.Reques
 			ArtifactID:         art.ID,
 			UserID:             ident.UserID,
 			Status:             status,
+			Mode:               mode,
 			TargetSessionID:    strings.TrimSpace(req.TargetSessionID),
 			HarnessLabel:       strings.TrimSpace(req.HarnessLabel),
 			AllowCreateSession: allowCreate,
@@ -262,6 +272,14 @@ func (s *Server) handleUpdateGrant(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		rec.Grant.Status = *req.Status
+	}
+	if req.Mode != nil {
+		mode := contract.GrantMode(strings.TrimSpace(string(*req.Mode)))
+		if err := mode.Validate(); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_mode", err.Error())
+			return
+		}
+		rec.Grant.Mode = mode
 	}
 	if req.TargetSessionID != nil {
 		rec.Grant.TargetSessionID = strings.TrimSpace(*req.TargetSessionID)
