@@ -504,17 +504,27 @@ func (s *Server) handleAccessCheck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	var sessionInjection *contract.SessionInjectionHint
+	if art.LiveReleaseID != "" {
+		if rel, err := s.cfg.Store.GetRelease(r.Context(), art.ID, art.LiveReleaseID); err == nil && rel.ManifestJSON != "" {
+			if manifest, err := contract.ParseManifest([]byte(rel.ManifestJSON)); err == nil {
+				sessionInjection = manifest.SessionInjection
+			}
+		}
+	}
+
 	writeJSON(w, http.StatusOK, contract.AccessCheckResponse{
-		Allowed:       true,
-		AppID:         art.ID,
-		Slug:          art.Slug,
-		Title:         art.Title,
-		URL:           s.artifactURL(art.Slug),
-		Visibility:    art.Visibility,
-		Mode:          art.Mode,
-		IsOwner:       ident.Authenticated && ident.UserID == art.OwnerID,
-		Authenticated: ident.Authenticated,
-		VisitorUserID: ident.UserID,
+		Allowed:          true,
+		AppID:            art.ID,
+		Slug:             art.Slug,
+		Title:            art.Title,
+		URL:              s.artifactURL(art.Slug),
+		Visibility:       art.Visibility,
+		Mode:             art.Mode,
+		IsOwner:          ident.Authenticated && ident.UserID == art.OwnerID,
+		Authenticated:    ident.Authenticated,
+		VisitorUserID:    ident.UserID,
+		SessionInjection: sessionInjection,
 	})
 }
 

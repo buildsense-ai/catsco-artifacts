@@ -829,3 +829,212 @@ func TestDevModeGrantURLDefaultsToLocalServer(t *testing.T) {
 		}
 	})
 }
+
+func TestSessionGrantModeCRUDAndUIAgnosticRuntimeInjection(t *testing.T) {
+	h := newGrantTestHarness(t, nil)
+
+	app := h.createArtifact("alice-token", contract.CreateArtifactRequest{
+		Slug:       "grant-mode-app",
+		Title:      "Grant Mode App",
+		Visibility: contract.VisibilityPublic,
+	})
+
+	// 1. POST without mode defaults cleanly to pinned_session.
+	createDefault := h.doJSON(http.MethodPost, "/v1/apps/"+app.ID+"/grants", "alice-token", contract.CreateSessionGrantRequest{
+		GrantToken:      "alice-token-1",
+		TargetSessionID: "sess_alice_1",
+		HarnessLabel:    "Main Chat",
+	})
+	if createDefault.StatusCode != http.StatusCreated {
+		t.Fatalf("POST default mode: expected 201, got %d: %s", createDefault.StatusCode, readBody(t, createDefault))
+	}
+	aliceGrant := decodeJSON[contract.SessionGrant](t, createDefault)
+	if aliceGrant.Mode != contract.GrantModePinnedSession {
+		t.Fatalf("expected default mode pinned_session, got %q", aliceGrant.Mode)
+	}
+
+	// 2. POST with explicit mode=follow_active stores and returns follow_active.
+	burst2 := 2
+	createExplicit := h.doJSON(http.MethodPost, "/v1/apps/"+app.ID+"/grants", "bob-token", contract.CreateSessionGrantRequest{
+		GrantToken:      "bob-token-1",
+		TargetSessionID: "sess_bob_1",
+		HarnessLabel:    "Saturday",
+		Mode:            contract.GrantModeFollowActive,
+		BurstLimit:      &burst2,
+	})
+	if createExplicit.StatusCode != http.StatusCreated {
+		t.Fatalf("POST explicit mode: expected 201, got %d: %s", createExplicit.StatusCode, readBody(t, createExplicit))
+	}
+	bobGrant := decodeJSON[contract.SessionGrant](t, createExplicit)
+	if bobGrant.Mode != contract.GrantModeFollowActive {
+		t.Fatalf("expected follow_active, got %q", bobGrant.Mode)
+	}
+
+	// 3. POST with invalid mode returns 400 invalid_mode.
+	badPost := h.doJSON(http.MethodPost, "/v1/apps/"+app.ID+"/grants", "carol-token", contract.CreateSessionGrantRequest{
+		GrantToken: "carol-token-1",
+		Mode:       contract.GrantMode("invalid_mode"),
+	})
+	if badPost.StatusCode != http.StatusBadRequest {
+		t.Fatalf("POST invalid mode: expected 400, got %d: %s", badPost.StatusCode, readBody(t, badPost))
+	}
+	badPostErr := decodeJSON[contract.ErrorResponse](t, badPost)
+	if badPostErr.Code != "invalid_mode" {
+		t.Fatalf("expected code invalid_mode, got %+v", badPostErr)
+	}
+
+	// 4. POST upsert updates mode cleanly (and returns 200 OK).
+	upsertAlice := h.doJSON(http.MethodPost, "/v1/apps/"+app.ID+"/grants", "alice-token", contract.CreateSessionGrantRequest{
+		GrantToken:      "alice-token-2",
+		TargetSessionID: "sess_alice_2",
+		HarnessLabel:    "Active Chat",
+		Mode:            contract.GrantModeFollowActive,
+	})
+	if upsertAlice.StatusCode != http.StatusOK {
+		t.Fatalf("POST upsert mode: expected 200, got %d: %s", upsertAlice.StatusCode, readBody(t, upsertAlice))
+	}
+	aliceGrant = decodeJSON[contract.SessionGrant](t, upsertAlice)
+	if aliceGrant.Mode != contract.GrantModeFollowActive || aliceGrant.TargetSessionID != "sess_alice_2" {
+		t.Fatalf("unexpected upserted grant: %+v", aliceGrant)
+	}
+
+	// 5. GET /v1/apps/{id}/grants and GET /v1/grants both return mode.
+	appGrantsResp := h.doJSON(http.MethodGet, "/v1/apps/"+app.ID+"/grants", "alice-token", nil)
+	if appGrantsResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/apps/{id}/grants: %d", appGrantsResp.StatusCode)
+	}
+	appGrants := decodeJSON[contract.ListSessionGrantsResponse](t, appGrantsResp)
+	if len(appGrants.Grants) != 1 || appGrants.Grants[0].Mode != contract.GrantModeFollowActive {
+		t.Fatalf("expected mode=follow_active in /v1/apps/{id}/grants, got %+v", appGrants.Grants)
+	}
+
+	userGrantsResp := h.doJSON(http.MethodGet, "/v1/grants", "alice-token", nil)
+	if userGrantsResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET /v1/grants: %d", userGrantsResp.StatusCode)
+	}
+	userGrants := decodeJSON[contract.ListSessionGrantsResponse](t, userGrantsResp)
+	if len(userGrants.Grants) != 1 || userGrants.Grants[0].Mode != contract.GrantModeFollowActive {
+		t.Fatalf("expected mode=follow_active in /v1/grants, got %+v", userGrants.Grants)
+	}
+
+	// 6. PATCH /v1/grants/{grantID} omitting mode preserves existing mode.
+	newLabel := "Renamed Chat"
+	patchPreserve := h.doJSON(http.MethodPatch, "/v1/grants/"+aliceGrant.ID, "alice-token", contract.UpdateSessionGrantRequest{
+		HarnessLabel: &newLabel,
+	})
+	if patchPreserve.StatusCode != http.StatusOK {
+		t.Fatalf("PATCH preserve mode: expected 200, got %d: %s", patchPreserve.StatusCode, readBody(t, patchPreserve))
+	}
+	patchedAlice := decodeJSON[contract.SessionGrant](t, patchPreserve)
+	if patchedAlice.Mode != contract.GrantModeFollowActive || patchedAlice.HarnessLabel != "Renamed Chat" {
+		t.Fatalf("PATCH omitting mode must preserve follow_active, got %+v", patchedAlice)
+	}
+
+	// 7. PATCH /v1/apps/{id}/grants/{grantID} updates mode when supplied.
+	pinned := contract.GrantModePinnedSession
+	patchAppScoped := h.doJSON(http.MethodPatch, "/v1/apps/"+app.ID+"/grants/"+aliceGrant.ID, "alice-token", contract.UpdateSessionGrantRequest{
+		Mode: &pinned,
+	})
+	if patchAppScoped.StatusCode != http.StatusOK {
+		t.Fatalf("PATCH app-scoped mode: expected 200, got %d: %s", patchAppScoped.StatusCode, readBody(t, patchAppScoped))
+	}
+	patchedAlice = decodeJSON[contract.SessionGrant](t, patchAppScoped)
+	if patchedAlice.Mode != contract.GrantModePinnedSession {
+		t.Fatalf("expected mode=pinned_session after app-scoped PATCH, got %+v", patchedAlice)
+	}
+
+	// 8. PATCH with invalid or empty mode returns 400 invalid_mode.
+	for _, badMode := range []contract.GrantMode{"", "everything"} {
+		m := badMode
+		badPatch := h.doJSON(http.MethodPatch, "/v1/grants/"+aliceGrant.ID, "alice-token", contract.UpdateSessionGrantRequest{
+			Mode: &m,
+		})
+		if badPatch.StatusCode != http.StatusBadRequest {
+			t.Fatalf("PATCH invalid mode %q: expected 400, got %d: %s", badMode, badPatch.StatusCode, readBody(t, badPatch))
+		}
+		errResp := decodeJSON[contract.ErrorResponse](t, badPatch)
+		if errResp.Code != "invalid_mode" {
+			t.Fatalf("PATCH invalid mode %q: expected code invalid_mode, got %+v", badMode, errResp)
+		}
+	}
+
+	// 9. Runtime injection remains 100% UI-agnostic: ignores mode and enforces
+	// only grant lookup, active/paused status, rate limits, and ChatHub forwarding.
+	platformURL := h.grants.PlatformURLForArtifact(h.srv.URL, app.ID)
+
+	// Bob has mode=follow_active; Alice has mode=pinned_session. Both inject cleanly to their target_session_id.
+	for _, tc := range []struct {
+		userID        string
+		wantSessionID string
+		msg           string
+	}{
+		{userID: "user-alice", wantSessionID: "sess_alice_2", msg: "hello from pinned"},
+		{userID: "user-bob", wantSessionID: "sess_bob_1", msg: "hello from follow_active 1"},
+	} {
+		injResp := h.doPlatformJSON(platformURL+"/sessions/inject", "", nil, contract.PlatformInjectMessageRequest{
+			UserID:  tc.userID,
+			Message: tc.msg,
+		})
+		if injResp.StatusCode != http.StatusOK {
+			t.Fatalf("inject for %s: expected 200, got %d: %s", tc.userID, injResp.StatusCode, readBody(t, injResp))
+		}
+		got := decodeJSON[contract.PlatformInjectMessageResponse](t, injResp)
+		if got.SessionID != tc.wantSessionID {
+			t.Fatalf("inject for %s: expected session %q, got %+v", tc.userID, tc.wantSessionID, got)
+		}
+	}
+
+	// Pausing Bob's follow_active grant still blocks injection with 403 grant_paused (and preserves mode).
+	paused := contract.GrantStatusPaused
+	pauseBob := h.doJSON(http.MethodPatch, "/v1/grants/"+bobGrant.ID, "bob-token", contract.UpdateSessionGrantRequest{
+		Status: &paused,
+	})
+	if pauseBob.StatusCode != http.StatusOK {
+		t.Fatalf("pause bob: %d", pauseBob.StatusCode)
+	}
+	bobPaused := decodeJSON[contract.SessionGrant](t, pauseBob)
+	if bobPaused.Mode != contract.GrantModeFollowActive || bobPaused.Status != contract.GrantStatusPaused {
+		t.Fatalf("expected paused + preserved follow_active, got %+v", bobPaused)
+	}
+
+	pausedInj := h.doPlatformJSON(platformURL+"/sessions/inject", "", nil, contract.PlatformInjectMessageRequest{
+		UserID:  "user-bob",
+		Message: "should be paused",
+	})
+	if pausedInj.StatusCode != http.StatusForbidden {
+		t.Fatalf("paused follow_active inject: expected 403, got %d", pausedInj.StatusCode)
+	}
+	if errResp := decodeJSON[contract.ErrorResponse](t, pausedInj); errResp.Code != "grant_paused" {
+		t.Fatalf("expected grant_paused, got %+v", errResp)
+	}
+
+	// Resuming Bob's follow_active grant enforces burst limit (limit=2; 1 already sent, 2nd succeeds, 3rd returns 429).
+	active := contract.GrantStatusActive
+	resumeBob := h.doJSON(http.MethodPatch, "/v1/apps/"+app.ID+"/grants/"+bobGrant.ID, "bob-token", contract.UpdateSessionGrantRequest{
+		Status: &active,
+	})
+	if resumeBob.StatusCode != http.StatusOK {
+		t.Fatalf("resume bob: %d", resumeBob.StatusCode)
+	}
+	resumeBob.Body.Close()
+
+	secondInj := h.doPlatformJSON(platformURL+"/sessions/inject", "", nil, contract.PlatformInjectMessageRequest{
+		UserID:  "user-bob",
+		Message: "hello from follow_active 2",
+	})
+	if secondInj.StatusCode != http.StatusOK {
+		t.Fatalf("2nd follow_active inject: expected 200, got %d: %s", secondInj.StatusCode, readBody(t, secondInj))
+	}
+	secondInj.Body.Close()
+
+	thirdInj := h.doPlatformJSON(platformURL+"/sessions/inject", "", nil, contract.PlatformInjectMessageRequest{
+		UserID:  "user-bob",
+		Message: "hello from follow_active 3 (rate limited)",
+	})
+	if thirdInj.StatusCode != http.StatusTooManyRequests {
+		t.Fatalf("3rd follow_active inject: expected 429, got %d: %s", thirdInj.StatusCode, readBody(t, thirdInj))
+	}
+	if errResp := decodeJSON[contract.ErrorResponse](t, thirdInj); errResp.Code != "burst_limit_exceeded" {
+		t.Fatalf("expected burst_limit_exceeded, got %+v", errResp)
+	}
+}

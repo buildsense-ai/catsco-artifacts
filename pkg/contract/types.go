@@ -101,19 +101,48 @@ type ScheduleSpec struct {
 	Path   string `json:"path"`
 }
 
+// SessionInjectionHint declares an Artifact's optional intent to inject
+// messages into a Visitor's chat session so host platforms can surface opt-in
+// Session Grant controls without coupling catsco-artifacts to chat UI.
+type SessionInjectionHint struct {
+	Enabled     bool      `json:"enabled"`
+	DefaultMode GrantMode `json:"default_mode,omitempty"`
+	Reason      string    `json:"reason,omitempty"`
+}
+
+// NormalizeAndValidate trims fields, defaults an omitted DefaultMode to
+// pinned_session, and rejects invalid DefaultMode values.
+func (h *SessionInjectionHint) NormalizeAndValidate() error {
+	if h == nil {
+		return nil
+	}
+	h.Reason = strings.TrimSpace(h.Reason)
+	mode := GrantMode(strings.TrimSpace(string(h.DefaultMode)))
+	if mode == "" {
+		h.DefaultMode = GrantModePinnedSession
+		return nil
+	}
+	if err := mode.Validate(); err != nil {
+		return fmt.Errorf("invalid session_injection.default_mode: %w", err)
+	}
+	h.DefaultMode = mode
+	return nil
+}
+
 // Manifest represents the parsed artifact.json contract shared by the server and CLI.
 type Manifest struct {
-	Name        string         `json:"name,omitempty"`
-	Title       string         `json:"title,omitempty"`
-	Description string         `json:"description,omitempty"`
-	Runtime     string         `json:"runtime,omitempty"`
-	Build       string         `json:"build,omitempty"`
-	Start       string         `json:"start,omitempty"`
-	Port        int            `json:"port,omitempty"`
-	Healthcheck string         `json:"healthcheck,omitempty"`
-	GuidePath   string         `json:"guide_path,omitempty"`
-	Actions     []ActionSpec   `json:"actions,omitempty"`
-	Schedules   []ScheduleSpec `json:"schedules,omitempty"`
+	Name             string                `json:"name,omitempty"`
+	Title            string                `json:"title,omitempty"`
+	Description      string                `json:"description,omitempty"`
+	Runtime          string                `json:"runtime,omitempty"`
+	Build            string                `json:"build,omitempty"`
+	Start            string                `json:"start,omitempty"`
+	Port             int                   `json:"port,omitempty"`
+	Healthcheck      string                `json:"healthcheck,omitempty"`
+	GuidePath        string                `json:"guide_path,omitempty"`
+	Actions          []ActionSpec          `json:"actions,omitempty"`
+	Schedules        []ScheduleSpec        `json:"schedules,omitempty"`
+	SessionInjection *SessionInjectionHint `json:"session_injection,omitempty"`
 }
 
 // Mode infers HostingMode from the manifest: presence of start implies dynamic,
@@ -125,13 +154,17 @@ func (m Manifest) Mode() HostingMode {
 	return HostingModeStatic
 }
 
-// ParseManifest decodes artifact.json bytes into a Manifest.
+// ParseManifest decodes artifact.json bytes into a Manifest and validates
+// optional passive declarations such as session_injection.
 func ParseManifest(data []byte) (Manifest, error) {
 	if len(strings.TrimSpace(string(data))) == 0 {
 		return Manifest{}, nil
 	}
 	var m Manifest
 	if err := json.Unmarshal(data, &m); err != nil {
+		return Manifest{}, fmt.Errorf("invalid artifact.json: %w", err)
+	}
+	if err := m.SessionInjection.NormalizeAndValidate(); err != nil {
 		return Manifest{}, fmt.Errorf("invalid artifact.json: %w", err)
 	}
 	return m, nil
@@ -202,17 +235,18 @@ type ListArtifactsResponse struct {
 
 // AccessCheckResponse is the payload for GET /v1/apps/{id}/access.
 type AccessCheckResponse struct {
-	Allowed       bool        `json:"allowed"`
-	AppID         string      `json:"app_id,omitempty"`
-	Slug          string      `json:"slug,omitempty"`
-	Title         string      `json:"title,omitempty"`
-	URL           string      `json:"url,omitempty"`
-	Visibility    Visibility  `json:"visibility,omitempty"`
-	Mode          HostingMode `json:"mode,omitempty"`
-	IsOwner       bool        `json:"is_owner,omitempty"`
-	Authenticated bool        `json:"authenticated"`
-	VisitorUserID string      `json:"visitor_user_id,omitempty"`
-	Reason        string      `json:"reason,omitempty"`
+	Allowed          bool                  `json:"allowed"`
+	AppID            string                `json:"app_id,omitempty"`
+	Slug             string                `json:"slug,omitempty"`
+	Title            string                `json:"title,omitempty"`
+	URL              string                `json:"url,omitempty"`
+	Visibility       Visibility            `json:"visibility,omitempty"`
+	Mode             HostingMode           `json:"mode,omitempty"`
+	IsOwner          bool                  `json:"is_owner,omitempty"`
+	Authenticated    bool                  `json:"authenticated"`
+	VisitorUserID    string                `json:"visitor_user_id,omitempty"`
+	Reason           string                `json:"reason,omitempty"`
+	SessionInjection *SessionInjectionHint `json:"session_injection,omitempty"`
 }
 
 // DeployResponse is the payload for POST /v1/apps/{id}/deploy.
