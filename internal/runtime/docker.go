@@ -602,6 +602,13 @@ func (d *DockerBackend) buildRunArgs(containerName, internalNet, imageID string,
 	if err := os.MkdirAll(absDataDir, 0o755); err != nil {
 		return nil, fmt.Errorf("ensure data dir %s: %w", absDataDir, err)
 	}
+	// Containers run with --cap-drop ALL (no CAP_DAC_OVERRIDE), and may run as
+	// UID 0 or a non-root image user (e.g. node=1000) that differs from the
+	// host service UID. Ensure the per-Artifact isolated /data mount is writable
+	// inside the container on Linux (including 0700 temp dirs in CI).
+	if err := os.Chmod(absDataDir, 0o777); err != nil {
+		return nil, fmt.Errorf("chmod data dir %s: %w", absDataDir, err)
+	}
 	if d.cfg.DataQuotaBytes > 0 {
 		used, err := directorySizeBytes(absDataDir)
 		if err != nil {
