@@ -233,9 +233,15 @@ func TestDockerDriverRealContainers(t *testing.T) {
 		if err != nil {
 			t.Fatalf("GET /env: %v", err)
 		}
-		var envPayload map[string]string
-		_ = json.NewDecoder(resp.Body).Decode(&envPayload)
+		envBody, err := io.ReadAll(resp.Body)
 		resp.Body.Close()
+		if err != nil {
+			t.Fatalf("read GET /env: %v", err)
+		}
+		var envPayload map[string]string
+		if err := json.Unmarshal(envBody, &envPayload); err != nil {
+			t.Fatalf("decode GET /env: %v (body=%q)", err, string(envBody))
+		}
 		if envPayload["data_dir"] != "/data" || envPayload["app_id"] != "art-node-1" || envPayload["port"] != "8080" || envPayload["platform_api_url"] == "" {
 			t.Fatalf("unexpected container env: %+v", envPayload)
 		}

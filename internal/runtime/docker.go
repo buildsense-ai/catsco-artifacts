@@ -40,7 +40,7 @@ const (
 // network and therefore cannot bypass EgressProxy to reach host/RFC1918/metadata
 // IPs via raw sockets.
 const gatewayScript = `
-import os, socket, threading
+import os, socket, threading, time
 
 EGRESS_HOST = os.environ["EGRESS_HOST"]
 EGRESS_PORT = int(os.environ["EGRESS_PORT"])
@@ -87,6 +87,7 @@ def tcp_forward_server(listen_port, target_host, target_port):
 def handle_tcp_forward(client, target_host, target_port):
     try:
         upstream = socket.create_connection((target_host, target_port), timeout=10)
+        upstream.settimeout(None)
     except Exception:
         client.close()
         return
@@ -132,7 +133,19 @@ def handle_connect(client):
             client.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
             client.close()
             return
-        upstream = socket.create_connection((host, int(port_str)), timeout=10)
+        upstream = None
+        last_err = None
+        for attempt in range(3):
+            try:
+                upstream = socket.create_connection((host, int(port_str)), timeout=10)
+                upstream.settimeout(None)
+                break
+            except OSError as exc:
+                last_err = exc
+                if attempt < 2:
+                    time.sleep(0.05)
+        if upstream is None:
+            raise last_err
         client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
         if rest:
             upstream.sendall(rest)
