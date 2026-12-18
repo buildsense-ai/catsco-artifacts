@@ -343,6 +343,7 @@ html, body {
   font: inherit;
   font-size: 13px;
   font-weight: 500;
+  text-decoration: none;
   cursor: pointer;
   display: inline-flex;
   align-items: center;
