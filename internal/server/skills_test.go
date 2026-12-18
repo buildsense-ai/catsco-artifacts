@@ -264,7 +264,7 @@ func TestEnsureCLIScriptsDownloadIntoOwnSkillBinOnly(t *testing.T) {
 				t.Fatalf("expected exactly 1 /dl/ request on initial bootstrap, got %d", dlHits.Load())
 			}
 
-			expectedLocalBin := filepath.Join(isolatedSkillDir, "bin", expectedBinName)
+			expectedLocalBin := filepath.Join(isolatedSkillDir, ".cache", "bin", expectedBinName)
 			gotBytes, err := os.ReadFile(expectedLocalBin)
 			if err != nil {
 				t.Fatalf("expected downloaded binary at %s: %v", expectedLocalBin, err)
@@ -380,7 +380,7 @@ func TestEnsureCLIMjsDownloadsIntoOwnSkillBinOnly(t *testing.T) {
 				t.Fatalf("expected exactly 1 /dl/ request on initial bootstrap, got %d", dlHits.Load())
 			}
 
-			expectedLocalBin := filepath.Join(isolatedSkillDir, "bin", expectedBinName)
+			expectedLocalBin := filepath.Join(isolatedSkillDir, ".cache", "bin", expectedBinName)
 			gotBytes, err := os.ReadFile(expectedLocalBin)
 			if err != nil {
 				t.Fatalf("expected downloaded binary at %s: %v", expectedLocalBin, err)

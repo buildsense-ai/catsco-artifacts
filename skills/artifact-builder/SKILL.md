@@ -10,7 +10,7 @@ Build, release, debug, and roll back **Artifact**s on `catsco-artifacts` using c
 ## Workflow
 
 0. **Bootstrap this Skill's local `artifact-cli` binary.**
-   - Run this Skill's self-contained bootstrap script so you always have a platform-matched binary inside this Skill's own `bin/` directory (no global install or cross-skill dependency):
+   - Run this Skill's self-contained bootstrap script so you always have a platform-matched binary inside this Skill's own `.cache/bin/` directory (no global install or cross-skill dependency):
      ```bash
      # Cross-platform (macOS / Linux / Windows):
      CLI="$(node <skill-dir>/scripts/ensure-cli.mjs)"
@@ -23,7 +23,7 @@ Build, release, debug, and roll back **Artifact**s on `catsco-artifacts` using c
      & $CLI whoami --json
      ```
    - Pass a custom Control Plane URL as the first argument or via `ARTIFACT_SERVER_URL` if not using `https://artifacts.catsco.cc:18443`.
-   - *Done when*: `"$CLI"` (or `& $CLI` in PowerShell) resolves to an executable path under `<skill-dir>/bin/artifact-cli` (or `.exe` on Windows).
+   - *Done when*: `"$CLI"` (or `& $CLI` in PowerShell) resolves to an executable path under `<skill-dir>/.cache/bin/artifact-cli` (or `.exe` on Windows).
 
 1. **Authenticate using the two-step non-blocking login flow (`whoami` → `login --start` → end turn → `login --finish`).**
    - Always check auth first: `"$CLI" whoami --json`.

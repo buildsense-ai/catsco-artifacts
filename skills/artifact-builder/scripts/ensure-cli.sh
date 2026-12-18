@@ -6,7 +6,7 @@ set -eu
 
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 SKILL_DIR="$(CDPATH= cd -- "${SCRIPT_DIR}/.." && pwd)"
-BIN_DIR="${SKILL_DIR}/bin"
+BIN_DIR="${SKILL_DIR}/.cache/bin"
 
 RAW_OS="${ARTIFACT_CLI_OS:-$(uname -s)}"
 RAW_ARCH="${ARTIFACT_CLI_ARCH:-$(uname -m)}"

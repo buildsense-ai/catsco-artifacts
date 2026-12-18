@@ -47,7 +47,7 @@ function isUsableBinary(binPath, isWindows) {
 async function main() {
   const scriptDir = path.dirname(fileURLToPath(import.meta.url));
   const skillDir = path.resolve(scriptDir, "..");
-  const binDir = path.join(skillDir, "bin");
+  const binDir = path.join(skillDir, ".cache", "bin");
 
   const { os, ext } = resolveOS(process.env.ARTIFACT_CLI_OS);
   const arch = resolveArch(process.env.ARTIFACT_CLI_ARCH);
