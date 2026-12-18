@@ -28,7 +28,15 @@ Activate this Skill immediately whenever ANY of the following is true:
 0. **Bootstrap this Skill's local `artifact-cli` binary (self-contained).**
    - Resolve or download `artifact-cli` strictly inside this Skill's own `bin/` directory (zero shared cross-skill paths or mutual dependency):
      ```bash
+     # Cross-platform (macOS / Linux / Windows):
+     CLI="$(node <skill-dir>/scripts/ensure-cli.mjs)"
+     # Or POSIX shell fallback when Node.js is unavailable:
      CLI="$(sh <skill-dir>/scripts/ensure-cli.sh)"
+     ```
+     On Windows PowerShell:
+     ```powershell
+     $CLI = (node "<skill-dir>\scripts\ensure-cli.mjs").Trim()
+     & $CLI whoami --json
      ```
    - Pass a custom Control Plane URL as the first argument or via `ARTIFACT_SERVER_URL` if not using `https://artifacts.catsco.cc:18443`.
 

@@ -12,10 +12,18 @@ Build, release, debug, and roll back **Artifact**s on `catsco-artifacts` using c
 0. **Bootstrap this Skill's local `artifact-cli` binary.**
    - Run this Skill's self-contained bootstrap script so you always have a platform-matched binary inside this Skill's own `bin/` directory (no global install or cross-skill dependency):
      ```bash
+     # Cross-platform (macOS / Linux / Windows):
+     CLI="$(node <skill-dir>/scripts/ensure-cli.mjs)"
+     # Or POSIX shell fallback when Node.js is unavailable:
      CLI="$(sh <skill-dir>/scripts/ensure-cli.sh)"
      ```
+     On Windows PowerShell:
+     ```powershell
+     $CLI = (node "<skill-dir>\scripts\ensure-cli.mjs").Trim()
+     & $CLI whoami --json
+     ```
    - Pass a custom Control Plane URL as the first argument or via `ARTIFACT_SERVER_URL` if not using `https://artifacts.catsco.cc:18443`.
-   - *Done when*: `"$CLI"` resolves to an executable path under `<skill-dir>/bin/artifact-cli` (or `.exe` on Windows).
+   - *Done when*: `"$CLI"` (or `& $CLI` in PowerShell) resolves to an executable path under `<skill-dir>/bin/artifact-cli` (or `.exe` on Windows).
 
 1. **Authenticate using the two-step non-blocking login flow (`whoami` → `login --start` → end turn → `login --finish`).**
    - Always check auth first: `"$CLI" whoami --json`.
@@ -209,8 +217,8 @@ Always supply an `idempotency_key` so retries deduplicate cleanly. Handle platfo
 `artifact-cli` resolves credentials in order of precedence: explicit CLI flags (`--server`, `--token`) > environment variables (`ARTIFACT_SERVER_URL` / `ARTIFACT_SERVER`, `ARTIFACT_TOKEN`) > saved local config (`~/.config/catsco-artifacts/config.json`, or `$XDG_CONFIG_HOME/catsco-artifacts/config.json`, or `--config <path>`). Pass `--json` on any command for machine-readable output.
 
 ```bash
-# Bootstrap local CLI for this Skill
-CLI="$(sh <skill-dir>/scripts/ensure-cli.sh)"
+# Bootstrap local CLI for this Skill (cross-platform Node; POSIX fallback: ensure-cli.sh)
+CLI="$(node <skill-dir>/scripts/ensure-cli.mjs)"
 
 # Two-step non-blocking auth (Agents)
 "$CLI" whoami
