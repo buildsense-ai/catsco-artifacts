@@ -30,7 +30,7 @@ Activate this Skill immediately whenever ANY of the following is true:
      ```bash
      CLI="$(sh <skill-dir>/scripts/ensure-cli.sh)"
      ```
-   - Pass a custom Control Plane URL as the first argument or via `ARTIFACT_SERVER_URL` if not using `https://artifacts.catsco.cc`.
+   - Pass a custom Control Plane URL as the first argument or via `ARTIFACT_SERVER_URL` if not using `https://artifacts.catsco.cc:18443`.
 
 1. **Check authentication (two-step non-blocking login if unauthenticated).**
    - Run:
@@ -40,13 +40,13 @@ Activate this Skill immediately whenever ANY of the following is true:
    - If `whoami` reports unauthenticated (HTTP 401 / not logged in):
      1. **Turn 1 — Start login without blocking**:
         ```bash
-        "$CLI" login --start --server https://artifacts.catsco.cc --label "<harness-name>" --json
+        "$CLI" login --start --server https://artifacts.catsco.cc:18443 --label "<harness-name>" --json
         ```
         This returns `verification_url`, `user_code`, `device_code`, `expires_in`, and `interval`, and exits `0` immediately.
      2. **STOP and end your turn immediately**: Send `verification_url` and `user_code` to the user, keep `device_code` in context, and ask them to reply once they click **Approve** in their signed-in browser.
      3. **Turn 2 — Finish login after user confirms approval**:
         ```bash
-        "$CLI" login --finish <device_code> --server https://artifacts.catsco.cc
+        "$CLI" login --finish <device_code> --server https://artifacts.catsco.cc:18443
         ```
         Then resume from Step 2.
 

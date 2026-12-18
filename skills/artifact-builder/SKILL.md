@@ -14,7 +14,7 @@ Build, release, debug, and roll back **Artifact**s on `catsco-artifacts` using c
      ```bash
      CLI="$(sh <skill-dir>/scripts/ensure-cli.sh)"
      ```
-   - Pass a custom Control Plane URL as the first argument or via `ARTIFACT_SERVER_URL` if not using `https://artifacts.catsco.cc`.
+   - Pass a custom Control Plane URL as the first argument or via `ARTIFACT_SERVER_URL` if not using `https://artifacts.catsco.cc:18443`.
    - *Done when*: `"$CLI"` resolves to an executable path under `<skill-dir>/bin/artifact-cli` (or `.exe` on Windows).
 
 1. **Authenticate using the two-step non-blocking login flow (`whoami` → `login --start` → end turn → `login --finish`).**
@@ -23,16 +23,16 @@ Build, release, debug, and roll back **Artifact**s on `catsco-artifacts` using c
    - If `whoami` reports unauthenticated (HTTP 401 / not logged in):
      1. **Turn 1 — Start login without blocking**:
         ```bash
-        "$CLI" login --start --server https://artifacts.catsco.cc --label "<harness-name>" --json
+        "$CLI" login --start --server https://artifacts.catsco.cc:18443 --label "<harness-name>" --json
         ```
         This immediately prints `verification_url`, `user_code`, `device_code`, `expires_in`, and `interval`, and exits `0`.
-     2. **STOP and end your turn immediately**: Send `verification_url` (e.g. `https://artifacts.catsco.cc/cli-auth?code=XXXX-XXXX`) and `user_code` to the user, keep `device_code` in your reply/context, and ask the user to let you know once they click **Approve** in their signed-in browser.
+     2. **STOP and end your turn immediately**: Send `verification_url` (e.g. `https://artifacts.catsco.cc:18443/cli-auth?code=XXXX-XXXX`) and `user_code` to the user, keep `device_code` in your reply/context, and ask the user to let you know once they click **Approve** in their signed-in browser.
      3. **Turn 2 — Finish login after user confirms approval**:
         ```bash
-        "$CLI" login --finish <device_code> --server https://artifacts.catsco.cc
+        "$CLI" login --finish <device_code> --server https://artifacts.catsco.cc:18443
         ```
         This exchanges the approved device code for a Personal API Key (PAT) and persists credentials to `~/.config/catsco-artifacts/config.json` (mode `0600`).
-   - Plain blocking `artifact-cli login` is for interactive human terminals only. For headless/CI environments with an existing PAT, run `"$CLI" login --server https://artifacts.catsco.cc --token <pat>` or export `ARTIFACT_TOKEN`.
+   - Plain blocking `artifact-cli login` is for interactive human terminals only. For headless/CI environments with an existing PAT, run `"$CLI" login --server https://artifacts.catsco.cc:18443 --token <pat>` or export `ARTIFACT_TOKEN`.
    - *Done when*: `"$CLI" whoami` prints the authenticated **Visitor** ID and active Control Plane server.
 
 2. **Choose hosting mode and start from a template.**
@@ -60,9 +60,9 @@ Build, release, debug, and roll back **Artifact**s on `catsco-artifacts` using c
 
 ## Domain Roles & Multi-Device PAT Portability
 
-- **Control Plane (`https://artifacts.catsco.cc` and `https://artifacts.catsco.cn`)**:
+- **Control Plane (`https://artifacts.catsco.cc:18443` and `https://artifacts.catsco.cn:18443`)**:
   - Hosts the Control Plane API (`/v1/*`), embedded Git host, Management UI, API Keys management, `/dl/` CLI binary downloads, and browser Device Flow approval page (`/cli-auth`).
-  - Both `.cc` and `.cn` share the exact same backend database and authentication seam (browser login cookies are isolated per domain); point `artifact-cli --server` at the Control Plane URL (e.g. `https://artifacts.catsco.cc`).
+  - Both `.cc` and `.cn` share the exact same backend database and authentication seam (browser login cookies are isolated per domain); point `artifact-cli --server` at the Control Plane URL (e.g. `https://artifacts.catsco.cc:18443`).
 - **Hosted Artifact Domain (`https://<slug>.app.catsco.fun`)**:
   - Dedicated registered domain serving live user **Artifact** web traffic, physically isolated from the Control Plane and main sites at the browser eTLD+1 boundary with per-subdomain `HttpOnly` session cookies.
   - Always share the permanent `https://<slug>.app.catsco.fun` URL with users (never share Control Plane `/v1/apps/...` URLs as the user-facing **Artifact** link).
@@ -214,10 +214,10 @@ CLI="$(sh <skill-dir>/scripts/ensure-cli.sh)"
 
 # Two-step non-blocking auth (Agents)
 "$CLI" whoami
-"$CLI" login --start --server https://artifacts.catsco.cc --label "my-harness" --json
+"$CLI" login --start --server https://artifacts.catsco.cc:18443 --label "my-harness" --json
 # -> Send verification_url + user_code to user and END TURN
 # -> On next turn after user approves:
-"$CLI" login --finish <device_code> --server https://artifacts.catsco.cc
+"$CLI" login --finish <device_code> --server https://artifacts.catsco.cc:18443
 "$CLI" logout [--revoke]
 
 # Build / Deploy / Debug / Rollback lifecycle

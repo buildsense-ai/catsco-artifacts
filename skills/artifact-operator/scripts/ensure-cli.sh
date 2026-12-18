@@ -58,7 +58,7 @@ elif [ -n "${ARTIFACT_SERVER_URL:-}" ]; then
 elif [ -n "${ARTIFACT_SERVER:-}" ]; then
   SERVER_URL="${ARTIFACT_SERVER}"
 else
-  SERVER_URL="https://artifacts.catsco.cc"
+  SERVER_URL="https://artifacts.catsco.cc:18443"
 fi
 SERVER_URL="${SERVER_URL%/}"
 DOWNLOAD_URL="${SERVER_URL}/dl/${ASSET_NAME}"
