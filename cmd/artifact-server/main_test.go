@@ -93,3 +93,38 @@ func TestDeriveListenPublicPort(t *testing.T) {
 		t.Fatalf("explicit publicBaseURL should suppress listen port derivation, got %q", got)
 	}
 }
+
+func TestValidateStartupConfigUIBridge(t *testing.T) {
+	t.Run("accepts empty allowed origins", func(t *testing.T) {
+		if err := validateStartupConfig(startupConfig{
+			AuthMode:               "dev",
+			UIBridgeAllowedOrigins: "",
+		}); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("accepts valid comma-separated origins", func(t *testing.T) {
+		if err := validateStartupConfig(startupConfig{
+			AuthMode:               "dev",
+			UIBridgeAllowedOrigins: "https://app.example.com, http://localhost:3000",
+		}); err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
+
+	t.Run("rejects wildcard or malformed origins", func(t *testing.T) {
+		for _, bad := range []string{"*", "https://*.example.com", "https://app.example.com/sub"} {
+			err := validateStartupConfig(startupConfig{
+				AuthMode:               "dev",
+				UIBridgeAllowedOrigins: bad,
+			})
+			if err == nil {
+				t.Fatalf("expected error for %q, got nil", bad)
+			}
+			if !strings.Contains(strings.ToLower(err.Error()), "ui bridge") {
+				t.Fatalf("expected error to mention UI Bridge, got %q", err.Error())
+			}
+		}
+	})
+}

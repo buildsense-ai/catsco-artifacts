@@ -125,6 +125,21 @@ func (h *SessionInjectionHint) NormalizeAndValidate() error {
 	return nil
 }
 
+// UIBridgeConfig declares an Artifact's optional opt-out from edge-gateway
+// UI Bridge script injection.
+type UIBridgeConfig struct {
+	Enabled *bool `json:"enabled,omitempty"`
+}
+
+// IsEnabled reports whether edge-gateway UI Bridge script injection is allowed
+// for this Artifact. Defaults to true when omitted.
+func (c *UIBridgeConfig) IsEnabled() bool {
+	if c == nil || c.Enabled == nil {
+		return true
+	}
+	return *c.Enabled
+}
+
 // Manifest represents the parsed artifact.json contract shared by the server and CLI.
 type Manifest struct {
 	Name             string                `json:"name,omitempty"`
@@ -139,6 +154,7 @@ type Manifest struct {
 	Actions          []ActionSpec          `json:"actions,omitempty"`
 	Schedules        []ScheduleSpec        `json:"schedules,omitempty"`
 	SessionInjection *SessionInjectionHint `json:"session_injection,omitempty"`
+	UIBridge         *UIBridgeConfig       `json:"ui_bridge,omitempty"`
 }
 
 // Mode infers HostingMode from the manifest: presence of start implies dynamic,

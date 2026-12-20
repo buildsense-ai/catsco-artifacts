@@ -50,18 +50,26 @@ func main() {
 		dockerStorageOpt = flag.String("docker-storage-opt", envOrDefault("ARTIFACT_DOCKER_STORAGE_OPT", ""), "optional Docker --storage-opt size cap (e.g. 512m on xfs+pquota)")
 		dataQuotaBytes   = flag.Int64("data-quota-bytes", envInt64OrDefault("ARTIFACT_DATA_QUOTA_BYTES", 1<<30), "persistent /data volume quota per Artifact in bytes (default 1 GiB)")
 		idleTimeout      = flag.Duration("idle-timeout", 15*time.Minute, "idle auto-sleep window for dynamic Artifacts")
-		platformAPIURL  = flag.String("platform-api-url", envOrDefault("ARTIFACT_PLATFORM_API_URL", ""), "host-reachable Platform API URL exposed to containers as PLATFORM_API_URL")
-		enableScheduler = flag.Bool("enable-scheduler", envBoolOrDefault("ARTIFACT_ENABLE_SCHEDULER", true), "enable Cron scheduler for artifact.json schedules[]")
+		platformAPIURL         = flag.String("platform-api-url", envOrDefault("ARTIFACT_PLATFORM_API_URL", ""), "host-reachable Platform API URL exposed to containers as PLATFORM_API_URL")
+		enableScheduler        = flag.Bool("enable-scheduler", envBoolOrDefault("ARTIFACT_ENABLE_SCHEDULER", true), "enable Cron scheduler for artifact.json schedules[]")
+		uiBridgeEnabled        = flag.Bool("ui-bridge-enabled", envBoolOrDefault("CATSCO_UI_BRIDGE_ENABLED", true), "enable edge-gateway /__artifact/ui-bridge.js hosting and HTML auto-injection (remains disabled when --ui-bridge-allowed-origins is empty)")
+		uiBridgeAllowedOrigins = flag.String("ui-bridge-allowed-origins", envOrDefault("CATSCO_UI_BRIDGE_ALLOWED_ORIGINS", ""), "comma-separated exact http(s)://host[:port] host origins allowed to connect to UI Bridge")
 	)
 	flag.Parse()
 
 	if err := validateStartupConfig(startupConfig{
-		AuthMode:      *authMode,
-		AppDomain:     *appDomain,
-		HandoffSecret: *handoffSecret,
-		HandoffURL:    *handoffURL,
+		AuthMode:               *authMode,
+		AppDomain:              *appDomain,
+		HandoffSecret:          *handoffSecret,
+		HandoffURL:             *handoffURL,
+		UIBridgeAllowedOrigins: *uiBridgeAllowedOrigins,
 	}); err != nil {
 		log.Fatalf("invalid configuration: %v", err)
+	}
+
+	parsedUIBridgeOrigins, err := server.ParseUIBridgeAllowedOrigins(*uiBridgeAllowedOrigins)
+	if err != nil {
+		log.Fatalf("invalid --ui-bridge-allowed-origins: %v", err)
 	}
 
 	resolvedDBPath := strings.TrimSpace(*dbPath)
@@ -188,9 +196,11 @@ func main() {
 		Scheme:        *scheme,
 		PublicPort:    derivedPublicPort,
 		PublicBaseURL: *publicBaseURL,
-		HandoffSecret:   *handoffSecret,
-		HandoffURL:      *handoffURL,
-		CLIDownloadsDir: *cliDownloadsDir,
+		HandoffSecret:          *handoffSecret,
+		HandoffURL:             *handoffURL,
+		CLIDownloadsDir:        *cliDownloadsDir,
+		UIBridgeEnabled:        *uiBridgeEnabled,
+		UIBridgeAllowedOrigins: parsedUIBridgeOrigins,
 	})
 
 	httpSrv := &http.Server{
@@ -216,7 +226,8 @@ func main() {
 		if strings.TrimSpace(*appDomain) != "" {
 			appHostPattern = "*." + strings.Trim(strings.TrimSpace(*appDomain), ".")
 		}
-		log.Printf("artifact-server listening on %s (apps=%s, auth=%s, chathub=%s)", *addr, appHostPattern, *authMode, *chathubMode)
+		uiBridgeActive := *uiBridgeEnabled && len(parsedUIBridgeOrigins) > 0
+		log.Printf("artifact-server listening on %s (apps=%s, auth=%s, chathub=%s, ui_bridge=%t)", *addr, appHostPattern, *authMode, *chathubMode, uiBridgeActive)
 		if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Fatalf("http server failed: %v", err)
 		}
@@ -231,10 +242,11 @@ func main() {
 }
 
 type startupConfig struct {
-	AuthMode      string
-	AppDomain     string
-	HandoffSecret string
-	HandoffURL    string
+	AuthMode               string
+	AppDomain              string
+	HandoffSecret          string
+	HandoffURL             string
+	UIBridgeAllowedOrigins string
 }
 
 // deriveListenPublicPort inherits the local listen port ONLY for plain HTTP
@@ -262,6 +274,9 @@ func validateStartupConfig(cfg startupConfig) error {
 		if hasHandoffURL || isHTTPWithAppDomain {
 			return errors.New("ARTIFACT_HANDOFF_SECRET / --handoff-secret is required when --handoff-url is set or when --auth-mode=http with --app-domain")
 		}
+	}
+	if _, err := server.ParseUIBridgeAllowedOrigins(cfg.UIBridgeAllowedOrigins); err != nil {
+		return err
 	}
 	return nil
 }
