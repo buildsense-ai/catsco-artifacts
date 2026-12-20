@@ -38,7 +38,13 @@ func ParseUIBridgeAllowedOrigins(raw string) ([]string, error) {
 	if raw == "" {
 		return nil, nil
 	}
-	parts := strings.Split(raw, ",")
+	return normalizeUIBridgeOrigins(strings.Split(raw, ","), true)
+}
+
+func normalizeUIBridgeOrigins(parts []string, strict bool) ([]string, error) {
+	if len(parts) == 0 {
+		return nil, nil
+	}
 	seen := make(map[string]struct{}, len(parts))
 	out := make([]string, 0, len(parts))
 	for _, part := range parts {
@@ -48,7 +54,10 @@ func ParseUIBridgeAllowedOrigins(raw string) ([]string, error) {
 		}
 		origin, err := normalizeUIBridgeOrigin(trimmed)
 		if err != nil {
-			return nil, err
+			if strict {
+				return nil, err
+			}
+			continue
 		}
 		if _, dup := seen[origin]; dup {
 			continue
@@ -102,22 +111,7 @@ func normalizeUIBridgeOrigin(raw string) (string, error) {
 }
 
 func sanitizeUIBridgeAllowedOrigins(origins []string) []string {
-	if len(origins) == 0 {
-		return nil
-	}
-	seen := make(map[string]struct{}, len(origins))
-	out := make([]string, 0, len(origins))
-	for _, raw := range origins {
-		origin, err := normalizeUIBridgeOrigin(raw)
-		if err != nil {
-			continue
-		}
-		if _, dup := seen[origin]; dup {
-			continue
-		}
-		seen[origin] = struct{}{}
-		out = append(out, origin)
-	}
+	out, _ := normalizeUIBridgeOrigins(origins, false)
 	return out
 }
 
@@ -168,26 +162,20 @@ func (s *Server) shouldInjectUIBridgeForRelease(rel contract.Release) bool {
 	return manifest.UIBridge.IsEnabled()
 }
 
+func headerLeadingToken(value string) string {
+	value = strings.TrimSpace(value)
+	if semi := strings.IndexByte(value, ';'); semi >= 0 {
+		value = strings.TrimSpace(value[:semi])
+	}
+	return value
+}
+
 func isHTMLContentType(ct string) bool {
-	ct = strings.TrimSpace(ct)
-	if ct == "" {
-		return false
-	}
-	if semi := strings.IndexByte(ct, ';'); semi >= 0 {
-		ct = strings.TrimSpace(ct[:semi])
-	}
-	return strings.EqualFold(ct, "text/html")
+	return strings.EqualFold(headerLeadingToken(ct), "text/html")
 }
 
 func isAttachmentDisposition(cd string) bool {
-	cd = strings.TrimSpace(cd)
-	if cd == "" {
-		return false
-	}
-	if semi := strings.IndexByte(cd, ';'); semi >= 0 {
-		cd = strings.TrimSpace(cd[:semi])
-	}
-	return strings.EqualFold(cd, "attachment")
+	return strings.EqualFold(headerLeadingToken(cd), "attachment")
 }
 
 func lastIndexFoldASCII(haystack, needle []byte) int {
@@ -374,7 +362,29 @@ func ensureCSPScriptSelfHeaders(h http.Header) {
 	}
 }
 
-func ensureCSPScriptSelf(policy string) (string, bool) {
+func ensureCSPScriptSelf(headerValue string) (string, bool) {
+	if strings.TrimSpace(headerValue) == "" {
+		return headerValue, false
+	}
+	rawPolicies := strings.Split(headerValue, ",")
+	out := make([]string, len(rawPolicies))
+	changedAny := false
+	for i, rawPolicy := range rawPolicies {
+		next, changed := ensureSingleCSPScriptSelf(rawPolicy)
+		if changed {
+			changedAny = true
+			out[i] = next
+		} else {
+			out[i] = strings.TrimSpace(rawPolicy)
+		}
+	}
+	if !changedAny {
+		return headerValue, false
+	}
+	return strings.Join(out, ", "), true
+}
+
+func ensureSingleCSPScriptSelf(policy string) (string, bool) {
 	if strings.TrimSpace(policy) == "" {
 		return policy, false
 	}
@@ -428,17 +438,9 @@ func ensureCSPScriptSelf(policy string) (string, bool) {
 		}
 	}
 	if scriptSrcIdx < 0 && scriptSrcElemIdx < 0 && defaultSrcIdx >= 0 {
-		if !cspTokensContainSelf(defaultSrcTokens) {
-			filtered := make([]string, 0, len(defaultSrcTokens)+2)
-			filtered = append(filtered, "script-src")
-			for _, tok := range defaultSrcTokens {
-				if strings.EqualFold(tok, "'none'") {
-					continue
-				}
-				filtered = append(filtered, tok)
-			}
-			filtered = append(filtered, "'self'")
-			directives = append(directives, strings.Join(filtered, " "))
+		candidate := strings.TrimSpace("script-src " + strings.Join(defaultSrcTokens, " "))
+		if next, ok := addSelfToCSPDirective(candidate); ok {
+			directives = append(directives, next)
 			changed = true
 		}
 	}
@@ -552,66 +554,60 @@ func modifyDynamicUIBridgeResponse(resp *http.Response) error {
 		return nil
 	}
 
-	if ce == "gzip" {
+	isGzip := ce == "gzip"
+	if !isGzip && resp.ContentLength > uiBridgeMaxHTMLBytes {
+		return nil
+	}
+
+	var (
+		reader  io.Reader = origBody
+		closers           = []io.Closer{origBody}
+	)
+	if isGzip {
 		gz, err := gzip.NewReader(origBody)
 		if err != nil {
 			return err
 		}
-		prefix, err := io.ReadAll(io.LimitReader(gz, uiBridgeMaxHTMLBytes+1))
-		if err != nil {
-			_ = gz.Close()
-			_ = origBody.Close()
-			return err
+		reader = gz
+		closers = []io.Closer{gz, origBody}
+	}
+	closeAll := func() {
+		for _, c := range closers {
+			_ = c.Close()
 		}
-		if len(prefix) > uiBridgeMaxHTMLBytes {
-			resp.Body = &multiCloserReadCloser{
-				Reader:  io.MultiReader(bytes.NewReader(prefix), gz),
-				closers: []io.Closer{gz, origBody},
-			}
-			resp.ContentLength = -1
-			resp.Header.Del("Content-Length")
-			resp.Header.Del("Content-Encoding")
-			return nil
-		}
-		_ = gz.Close()
-		_ = origBody.Close()
-
-		rewritten, changed := injectUIBridgeHTML(prefix)
-		resp.Body = io.NopCloser(bytes.NewReader(rewritten))
-		resp.ContentLength = int64(len(rewritten))
-		resp.Header.Set("Content-Length", strconv.Itoa(len(rewritten)))
-		resp.Header.Del("Content-Encoding")
-		resp.Header.Del("ETag")
-		if changed {
-			ensureCSPScriptSelfHeaders(resp.Header)
-		}
-		return nil
 	}
 
-	if resp.ContentLength > uiBridgeMaxHTMLBytes {
-		return nil
-	}
-
-	prefix, err := io.ReadAll(io.LimitReader(origBody, uiBridgeMaxHTMLBytes+1))
+	prefix, err := io.ReadAll(io.LimitReader(reader, uiBridgeMaxHTMLBytes+1))
 	if err != nil {
-		_ = origBody.Close()
+		closeAll()
 		return err
 	}
 	if len(prefix) > uiBridgeMaxHTMLBytes {
 		resp.Body = &multiCloserReadCloser{
-			Reader:  io.MultiReader(bytes.NewReader(prefix), origBody),
-			closers: []io.Closer{origBody},
+			Reader:  io.MultiReader(bytes.NewReader(prefix), reader),
+			closers: closers,
+		}
+		if isGzip {
+			resp.ContentLength = -1
+			resp.Header.Del("Content-Length")
+			resp.Header.Del("Content-Encoding")
+			resp.Header.Del("ETag")
 		}
 		return nil
 	}
-	_ = origBody.Close()
+	closeAll()
 
 	rewritten, changed := injectUIBridgeHTML(prefix)
 	resp.Body = io.NopCloser(bytes.NewReader(rewritten))
-	if changed {
+	if isGzip || changed {
 		resp.ContentLength = int64(len(rewritten))
 		resp.Header.Set("Content-Length", strconv.Itoa(len(rewritten)))
 		resp.Header.Del("ETag")
+	}
+	if isGzip {
+		resp.Header.Del("Content-Encoding")
+	}
+	if changed {
 		ensureCSPScriptSelfHeaders(resp.Header)
 	}
 	return nil

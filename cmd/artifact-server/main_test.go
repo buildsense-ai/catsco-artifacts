@@ -1,6 +1,7 @@
 package main
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -65,7 +66,7 @@ func TestValidateStartupConfigHandoffSecret(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			err := validateStartupConfig(tc.cfg)
+			_, err := validateStartupConfig(tc.cfg)
 			if tc.wantErr {
 				if err == nil {
 					t.Fatalf("expected error, got nil")
@@ -96,26 +97,35 @@ func TestDeriveListenPublicPort(t *testing.T) {
 
 func TestValidateStartupConfigUIBridge(t *testing.T) {
 	t.Run("accepts empty allowed origins", func(t *testing.T) {
-		if err := validateStartupConfig(startupConfig{
+		validated, err := validateStartupConfig(startupConfig{
 			AuthMode:               "dev",
 			UIBridgeAllowedOrigins: "",
-		}); err != nil {
+		})
+		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
+		}
+		if len(validated.UIBridgeAllowedOrigins) != 0 {
+			t.Fatalf("expected empty parsed origins, got %v", validated.UIBridgeAllowedOrigins)
 		}
 	})
 
-	t.Run("accepts valid comma-separated origins", func(t *testing.T) {
-		if err := validateStartupConfig(startupConfig{
+	t.Run("accepts and returns normalized comma-separated origins", func(t *testing.T) {
+		validated, err := validateStartupConfig(startupConfig{
 			AuthMode:               "dev",
-			UIBridgeAllowedOrigins: "https://app.example.com, http://localhost:3000",
-		}); err != nil {
+			UIBridgeAllowedOrigins: "HTTPS://App.Example.com:443, http://localhost:3000, https://app.example.com",
+		})
+		if err != nil {
 			t.Fatalf("unexpected error: %v", err)
+		}
+		want := []string{"https://app.example.com", "http://localhost:3000"}
+		if !reflect.DeepEqual(validated.UIBridgeAllowedOrigins, want) {
+			t.Fatalf("parsed origins = %v, want %v", validated.UIBridgeAllowedOrigins, want)
 		}
 	})
 
 	t.Run("rejects wildcard or malformed origins", func(t *testing.T) {
 		for _, bad := range []string{"*", "https://*.example.com", "https://app.example.com/sub"} {
-			err := validateStartupConfig(startupConfig{
+			_, err := validateStartupConfig(startupConfig{
 				AuthMode:               "dev",
 				UIBridgeAllowedOrigins: bad,
 			})
@@ -125,6 +135,40 @@ func TestValidateStartupConfigUIBridge(t *testing.T) {
 			if !strings.Contains(strings.ToLower(err.Error()), "ui bridge") {
 				t.Fatalf("expected error to mention UI Bridge, got %q", err.Error())
 			}
+		}
+	})
+}
+
+func TestUIBridgeEnvDefaults(t *testing.T) {
+	t.Run("defaults enabled=true and empty origins when unset", func(t *testing.T) {
+		t.Setenv("ARTIFACT_UI_BRIDGE_ENABLED", "")
+		t.Setenv("ARTIFACT_UI_BRIDGE_ALLOWED_ORIGINS", "")
+		enabled, origins := uiBridgeEnvDefaults()
+		if !enabled || origins != "" {
+			t.Fatalf("got (%t, %q), want (true, \"\")", enabled, origins)
+		}
+	})
+
+	t.Run("reads ARTIFACT_UI_BRIDGE_* env vars", func(t *testing.T) {
+		t.Setenv("ARTIFACT_UI_BRIDGE_ENABLED", "false")
+		t.Setenv("ARTIFACT_UI_BRIDGE_ALLOWED_ORIGINS", "https://host.example,http://localhost:3000")
+		enabled, origins := uiBridgeEnvDefaults()
+		if enabled {
+			t.Fatalf("expected enabled=false from ARTIFACT_UI_BRIDGE_ENABLED=false")
+		}
+		if origins != "https://host.example,http://localhost:3000" {
+			t.Fatalf("origins = %q, want https://host.example,http://localhost:3000", origins)
+		}
+	})
+
+	t.Run("ignores non-ARTIFACT prefixed UI bridge env vars", func(t *testing.T) {
+		t.Setenv("ARTIFACT_UI_BRIDGE_ENABLED", "")
+		t.Setenv("ARTIFACT_UI_BRIDGE_ALLOWED_ORIGINS", "")
+		t.Setenv("CATSCO"+"_UI_BRIDGE_ENABLED", "false")
+		t.Setenv("CATSCO"+"_UI_BRIDGE_ALLOWED_ORIGINS", "https://legacy.example")
+		enabled, origins := uiBridgeEnvDefaults()
+		if !enabled || origins != "" {
+			t.Fatalf("got (%t, %q), want legacy env vars ignored", enabled, origins)
 		}
 	})
 }

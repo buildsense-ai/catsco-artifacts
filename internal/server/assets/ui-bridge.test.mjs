@@ -24,7 +24,6 @@ function createBrowserEnv(options = {}) {
     title = 'Demo App',
     isIframe = true,
     config = undefined,
-    sourceTransform = null,
     fetchImpl = null,
   } = options;
 
@@ -73,7 +72,17 @@ function createBrowserEnv(options = {}) {
       this.parentNode = null;
       this.children = [];
       this.attributes = new Map();
-      this.style = {};
+      this.styleWrites = [];
+      this.style = new Proxy(
+        {},
+        {
+          set: (target, prop, value) => {
+            target[prop] = value;
+            this.styleWrites.push({ prop, value });
+            return true;
+          },
+        }
+      );
       this.computedStyle = {
         display: 'block',
         visibility: 'visible',
@@ -255,6 +264,10 @@ function createBrowserEnv(options = {}) {
 
     getBoundingClientRect() {
       return { ...this.rect };
+    }
+
+    get offsetWidth() {
+      return this.rect.width;
     }
 
     scrollIntoView() {
@@ -483,10 +496,21 @@ function createBrowserEnv(options = {}) {
   class FakeXMLHttpRequest {
     constructor() {
       this.status = 0;
-      this.responseText = '';
+      this.responseType = '';
+      this._responseText = '';
+      this.response = null;
       this.readyState = 0;
       this._listeners = new Map();
       this._headers = {};
+    }
+    get responseText() {
+      if (this.responseType && this.responseType !== 'text') {
+        throw new Error("InvalidStateError: Failed to read 'responseText' when responseType is not '' or 'text'");
+      }
+      return this._responseText;
+    }
+    set responseText(v) {
+      this._responseText = v;
     }
     open(method, reqUrl) {
       this._method = method;
@@ -505,13 +529,19 @@ function createBrowserEnv(options = {}) {
     }
     _complete(status, body) {
       this.status = status;
-      this.responseText = body;
+      if (this.responseType === 'json') {
+        this.response = body;
+      } else {
+        this._responseText = body;
+        this.response = body;
+      }
       this.readyState = 4;
       for (const fn of this._listeners.get('loadend') || []) fn();
     }
     _fail() {
       this.status = 0;
-      this.responseText = '';
+      this._responseText = '';
+      this.response = null;
       this.readyState = 4;
       for (const fn of this._listeners.get('error') || []) fn();
       for (const fn of this._listeners.get('loadend') || []) fn();
@@ -700,10 +730,7 @@ function createBrowserEnv(options = {}) {
   }
 
   function loadBridge() {
-    let source = fs.readFileSync(BRIDGE_PATH, 'utf8');
-    if (typeof sourceTransform === 'function') {
-      source = sourceTransform(source);
-    }
+    const source = fs.readFileSync(BRIDGE_PATH, 'utf8');
     const context = vm.createContext(sandbox);
     vm.runInContext(source, context, { filename: 'ui-bridge.js' });
   }
@@ -808,19 +835,6 @@ test('Slice 1: boot announces only to allowlisted origins, never "*", and stays 
   assert.equal(env.postedMessages[0].data.protocol, PROTOCOL);
   assert.equal(env.postedMessages[0].data.type, 'bridge.announce');
   assert.equal(env.postedMessages[0].data.title, 'Demo App');
-
-  // 4. Placeholder token replacement seam (for gateway Ticket #26)
-  const replaced = createBrowserEnv({
-    isIframe: true,
-    sourceTransform: (src) =>
-      src.replace(
-        '/*__ARTIFACT_UI_BRIDGE_ALLOWED_ORIGINS__*/[]/*/__ARTIFACT_UI_BRIDGE_ALLOWED_ORIGINS__*/',
-        JSON.stringify([VALID_ORIGIN])
-      ),
-  });
-  replaced.loadBridge();
-  assert.equal(replaced.postedMessages.length, 1);
-  assert.equal(replaced.postedMessages[0].targetOrigin, VALID_ORIGIN);
 });
 
 test('Slice 1: strict origin, source, and 128-bit nonce enforcement on handshake and post-connect messages', () => {
@@ -1011,6 +1025,22 @@ test('Slice 2: ui.snapshot extracts visible interactive elements, masks password
   link.textContent = 'View History';
   document.body.appendChild(link);
 
+  // Input button types should surface their value as label (not as item.value)
+  const inputSubmit = document.createElement('input');
+  inputSubmit.type = 'submit';
+  inputSubmit.value = '提交';
+  document.body.appendChild(inputSubmit);
+
+  const inputButton = document.createElement('input');
+  inputButton.type = 'button';
+  inputButton.setAttribute('value', '取消');
+  document.body.appendChild(inputButton);
+
+  const inputReset = document.createElement('input');
+  inputReset.type = 'reset';
+  inputReset.value = '重置';
+  document.body.appendChild(inputReset);
+
   env.loadBridge();
   env.connect();
 
@@ -1069,6 +1099,21 @@ test('Slice 2: ui.snapshot extracts visible interactive elements, masks password
   const linkEl = snap.elements.find((e) => e.tag === 'a');
   assert.ok(linkEl);
   assert.equal(linkEl.href, '/history');
+
+  const inputSubmitEl = snap.elements.find((e) => e.tag === 'input' && e.type === 'submit');
+  assert.ok(inputSubmitEl);
+  assert.equal(inputSubmitEl.label, '提交');
+  assert.equal('value' in inputSubmitEl, false);
+
+  const inputButtonEl = snap.elements.find((e) => e.tag === 'input' && e.type === 'button');
+  assert.ok(inputButtonEl);
+  assert.equal(inputButtonEl.label, '取消');
+  assert.equal('value' in inputButtonEl, false);
+
+  const inputResetEl = snap.elements.find((e) => e.tag === 'input' && e.type === 'reset');
+  assert.ok(inputResetEl);
+  assert.equal(inputResetEl.label, '重置');
+  assert.equal('value' in inputResetEl, false);
 });
 
 test('Slice 2: ui.snapshot hard-caps serialized UTF-8 output at <= 12 KiB with truncated: true', async () => {
@@ -1456,6 +1501,56 @@ test('Slice 4: ui.diagnostics captures errors and sanitized fetch/XHR failures i
   assert.equal(diagRes2.data.data.entries[19].message, 'ring-entry-25');
 });
 
+test('Slice 4: ui.diagnostics serializes XHR responseType="json" error bodies with 300-char cap and handles stringify failure safely', async () => {
+  const env = createBrowserEnv({ config: { allowedOrigins: [VALID_ORIGIN] } });
+  env.loadBridge();
+  env.connect({ motion_mode: 'fast' });
+
+  // 1. Standard JSON error object
+  const xhrJson = new env.sandbox.XMLHttpRequest();
+  xhrJson.responseType = 'json';
+  xhrJson.open('POST', 'https://demo.app.example.test/api/forms/submit?secret=HIDE');
+  xhrJson.send();
+  xhrJson._complete(400, { code: 'validation_error', message: 'Email is required', field: 'email' });
+
+  // 2. Oversized JSON error object (>300 chars) -> truncated to 300
+  const xhrBigJson = new env.sandbox.XMLHttpRequest();
+  xhrBigJson.responseType = 'json';
+  xhrBigJson.open('PUT', 'https://demo.app.example.test/api/forms/big');
+  xhrBigJson.send();
+  xhrBigJson._complete(422, { detail: 'Y'.repeat(500) });
+
+  // 3. Unserializable circular JSON object -> safely falls back to empty body without throwing
+  const circular = { code: 'loop' };
+  circular.self = circular;
+  const xhrCirc = new env.sandbox.XMLHttpRequest();
+  xhrCirc.responseType = 'json';
+  xhrCirc.open('PATCH', 'https://demo.app.example.test/api/forms/circular');
+  xhrCirc.send();
+  xhrCirc._complete(500, circular);
+
+  const diagRes = await env.callBridge('ui.diagnostics', {}, { call_id: 'diag_xhr_json' });
+  assert.equal(diagRes.data.ok, true);
+  const { entries } = diagRes.data.data;
+  assert.equal(entries.length, 3);
+
+  const e1 = entries.find((e) => e.pathname === '/api/forms/submit');
+  assert.ok(e1);
+  assert.equal(e1.status, 400);
+  assert.equal(e1.body, '{"code":"validation_error","message":"Email is required","field":"email"}');
+
+  const e2 = entries.find((e) => e.pathname === '/api/forms/big');
+  assert.ok(e2);
+  assert.equal(e2.status, 422);
+  assert.equal(e2.body.length, 300);
+  assert.ok(e2.body.startsWith('{"detail":"YYYY'));
+
+  const e3 = entries.find((e) => e.pathname === '/api/forms/circular');
+  assert.ok(e3);
+  assert.equal(e3.status, 500);
+  assert.equal(e3.body, '');
+});
+
 test('Slice 5: visual overlay mounts in ShadowRoot (pointer-events: none, max z-index), respects smooth vs fast via bridge.config, and stays hidden from snapshot', async () => {
   const env = createBrowserEnv({ config: { allowedOrigins: [VALID_ORIGIN] } });
   const { document } = env;
@@ -1504,6 +1599,53 @@ test('Slice 5: visual overlay mounts in ShadowRoot (pointer-events: none, max z-
     fastRes.data.data.snapshot.elements.some((e) => e.label && e.label.includes('点击')),
     false
   );
+});
+
+test('Slice 5: smooth click ripple resets scale(0.3) and opacity before animating to scale(1.35) on every click', async () => {
+  const env = createBrowserEnv({ config: { allowedOrigins: [VALID_ORIGIN] } });
+  const { document } = env;
+
+  const btn = document.createElement('button');
+  btn.textContent = 'Trigger';
+  document.body.appendChild(btn);
+
+  env.loadBridge();
+  env.connect({ motion_mode: 'smooth' });
+
+  const snap = (await env.callBridge('ui.snapshot', {}, { call_id: 'rip_s1' })).data.data;
+  const btnRef = snap.elements[0].ref;
+
+  // First click
+  const r1 = await env.callBridge('ui.act', { action: 'click', ref: btnRef }, { call_id: 'rip_1' });
+  assert.equal(r1.data.ok, true);
+
+  const host = document.getElementById('__artifact_ui_bridge_root');
+  assert.ok(host && host.shadowRoot);
+  const ripple = host.shadowRoot.querySelector('.aub-ripple');
+  assert.ok(ripple, 'Expected .aub-ripple element inside overlay ShadowRoot');
+
+  const assertRippleAnimated = (writes, clickLabel) => {
+    const transforms = writes.filter((w) => w.prop === 'transform').map((w) => w.value);
+    const resetIdx = transforms.indexOf('scale(0.3)');
+    const expandIdx = transforms.indexOf('scale(1.35)', resetIdx + 1);
+    assert.ok(
+      resetIdx >= 0 && expandIdx > resetIdx,
+      `${clickLabel}: expected ripple transform scale(0.3) -> scale(1.35), got ${JSON.stringify(transforms)}`
+    );
+    const opacities = writes.filter((w) => w.prop === 'opacity').map((w) => w.value);
+    assert.ok(
+      opacities.includes('0.9'),
+      `${clickLabel}: expected ripple opacity reset to 0.9, got ${JSON.stringify(opacities)}`
+    );
+  };
+
+  assertRippleAnimated(ripple.styleWrites, 'click #1');
+
+  // Second click must re-reset and re-trigger the ripple animation cleanly
+  ripple.styleWrites.length = 0;
+  const r2 = await env.callBridge('ui.act', { action: 'click', ref: btnRef }, { call_id: 'rip_2' });
+  assert.equal(r2.data.ok, true);
+  assertRippleAnimated(ripple.styleWrites, 'click #2');
 });
 
 test('Slice 5: bridge.abort cancels in-flight action immediately and hides overlay', async () => {

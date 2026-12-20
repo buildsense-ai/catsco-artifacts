@@ -3,10 +3,9 @@
  *
  * Host-agnostic, zero-dependency in-page probe.
  * Config injection seam for edge gateway:
- *   Option A (recommended): prepend
+ *   Prepend
  *     window.__ARTIFACT_UI_BRIDGE_CONFIG__ = {"allowedOrigins":["https://host.example"]};
- *   Option B: replace the inline DEFAULT_ALLOWED_ORIGINS token marker with a JSON array.
- * If neither is supplied, allowedOrigins defaults to [] and the probe stays dormant.
+ * If not supplied, allowedOrigins defaults to [] and the probe stays dormant.
  */
 (function () {
   'use strict';
@@ -17,7 +16,6 @@
   root.__ARTIFACT_UI_BRIDGE_LOADED__ = true;
 
   var PROTOCOL = 'artifact.ui-bridge.v1';
-  var DEFAULT_ALLOWED_ORIGINS = /*__ARTIFACT_UI_BRIDGE_ALLOWED_ORIGINS__*/[]/*/__ARTIFACT_UI_BRIDGE_ALLOWED_ORIGINS__*/;
   var OVERLAY_ROOT_ID = '__artifact_ui_bridge_root';
   var OVERLAY_ATTR = 'data-artifact-ui-bridge-overlay';
   var MAX_SNAPSHOT_BYTES = 12288;
@@ -85,7 +83,7 @@
     if (cfg && Array.isArray(cfg.allowedOrigins)) {
       return normalizeAllowedOrigins(cfg.allowedOrigins);
     }
-    return normalizeAllowedOrigins(DEFAULT_ALLOWED_ORIGINS);
+    return [];
   }
 
   var allowedOrigins = resolveAllowedOrigins();
@@ -95,7 +93,6 @@
   var trustedOrigin = null;
   var sessionNonce = null;
   var motionMode = 'smooth';
-  var actorLabel = '';
 
   function getCurrentUrl() {
     return String((window.location && window.location.href) || '');
@@ -277,7 +274,13 @@
     if (titleAttr) return truncate(titleAttr, 80);
 
     var tag = el.tagName;
-    if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
+    if (tag === 'INPUT') {
+      var inputType = String(el.type || '').toLowerCase();
+      if (inputType === 'submit' || inputType === 'button' || inputType === 'reset') {
+        var inputVal = normalizeText(el.value || (el.getAttribute && el.getAttribute('value')) || '');
+        if (inputVal) return truncate(inputVal, 80);
+      }
+    } else if (tag !== 'TEXTAREA' && tag !== 'SELECT') {
       var inner = normalizeText(el.innerText || el.textContent || '');
       if (inner) return truncate(inner, 80);
     }
@@ -521,6 +524,15 @@
               : '';
         var method = String((init && init.method) || (input && input.method) || 'GET').toUpperCase();
         var pathname = sanitizePathname(rawUrl);
+        function recordFetchDiag(status, body) {
+          pushDiagnostic({
+            kind: 'fetch',
+            method: method,
+            pathname: pathname,
+            status: status,
+            body: truncate(String(body || ''), MAX_DIAG_TEXT),
+          });
+        }
 
         return Promise.resolve()
           .then(function () {
@@ -534,53 +546,23 @@
                   try {
                     Promise.resolve(res.clone().text()).then(
                       function (txt) {
-                        pushDiagnostic({
-                          kind: 'fetch',
-                          method: method,
-                          pathname: pathname,
-                          status: res.status,
-                          body: truncate(String(txt || ''), MAX_DIAG_TEXT),
-                        });
+                        recordFetchDiag(res.status, txt);
                       },
                       function () {
-                        pushDiagnostic({
-                          kind: 'fetch',
-                          method: method,
-                          pathname: pathname,
-                          status: res.status,
-                          body: '',
-                        });
+                        recordFetchDiag(res.status, '');
                       }
                     );
                   } catch (_e) {
-                    pushDiagnostic({
-                      kind: 'fetch',
-                      method: method,
-                      pathname: pathname,
-                      status: res.status,
-                      body: '',
-                    });
+                    recordFetchDiag(res.status, '');
                   }
                 } else {
-                  pushDiagnostic({
-                    kind: 'fetch',
-                    method: method,
-                    pathname: pathname,
-                    status: res.status,
-                    body: '',
-                  });
+                  recordFetchDiag(res.status, '');
                 }
               }
               return res;
             },
             function (err) {
-              pushDiagnostic({
-                kind: 'fetch',
-                method: method,
-                pathname: pathname,
-                status: 0,
-                body: truncate(formatDiagValue(err), MAX_DIAG_TEXT),
-              });
+              recordFetchDiag(0, formatDiagValue(err));
               throw err;
             }
           );
@@ -616,6 +598,8 @@
                 try {
                   if (!xhr.responseType || xhr.responseType === 'text') {
                     bodyText = String(xhr.responseText || '');
+                  } else if (xhr.responseType === 'json' && xhr.response != null) {
+                    bodyText = typeof xhr.response === 'string' ? xhr.response : JSON.stringify(xhr.response) || '';
                   }
                 } catch (_e) {
                   bodyText = '';
@@ -715,10 +699,16 @@
   function triggerRipple(cx, cy) {
     var ov = ensureOverlay();
     if (!ov) return;
-    ov.ripple.style.left = Math.round(cx) + 'px';
-    ov.ripple.style.top = Math.round(cy) + 'px';
-    ov.ripple.style.opacity = '0.9';
-    ov.ripple.style.transform = 'scale(1.35)';
+    var ripple = ov.ripple;
+    ripple.style.transition = 'none';
+    ripple.style.left = Math.round(cx) + 'px';
+    ripple.style.top = Math.round(cy) + 'px';
+    ripple.style.opacity = '0.9';
+    ripple.style.transform = 'scale(0.3)';
+    void ripple.offsetWidth;
+    ripple.style.transition = '';
+    ripple.style.opacity = '0';
+    ripple.style.transform = 'scale(1.35)';
   }
 
   function animateVisualTarget(el, statusText, withRipple, op) {
@@ -1028,6 +1018,14 @@
     return el;
   }
 
+  function resolveAndScrollElement(ref) {
+    var el = resolveActiveElement(ref);
+    if (typeof el.scrollIntoView === 'function') {
+      el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    }
+    return el;
+  }
+
   function createEvent(ctorName, type, init) {
     var Ctor = window[ctorName] || window.Event;
     try {
@@ -1138,10 +1136,7 @@
 
     return Promise.resolve().then(function () {
       if (action === 'click') {
-        var clickEl = resolveActiveElement(params.ref);
-        if (typeof clickEl.scrollIntoView === 'function') {
-          clickEl.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-        }
+        var clickEl = resolveAndScrollElement(params.ref);
         return animateVisualTarget(clickEl, '点击', true, op).then(function () {
           dispatchPointerClick(clickEl);
           return waitForSettle(op);
@@ -1149,10 +1144,7 @@
       }
 
       if (action === 'type') {
-        var typeEl = resolveActiveElement(params.ref);
-        if (typeof typeEl.scrollIntoView === 'function') {
-          typeEl.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-        }
+        var typeEl = resolveAndScrollElement(params.ref);
         return animateVisualTarget(typeEl, '正在输入...', false, op).then(function () {
           if (typeof typeEl.focus === 'function') typeEl.focus();
           var incoming = params.value == null ? '' : String(params.value);
@@ -1187,11 +1179,8 @@
       }
 
       if (action === 'select') {
-        var selEl = resolveActiveElement(params.ref);
+        var selEl = resolveAndScrollElement(params.ref);
         var targetVal = params.value == null ? '' : String(params.value);
-        if (typeof selEl.scrollIntoView === 'function') {
-          selEl.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-        }
 
         if (selEl.tagName === 'SELECT') {
           return animateVisualTarget(selEl, '选择', false, op).then(function () {
@@ -1244,10 +1233,7 @@
       }
 
       if (action === 'hover') {
-        var hoverEl = resolveActiveElement(params.ref);
-        if (typeof hoverEl.scrollIntoView === 'function') {
-          hoverEl.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-        }
+        var hoverEl = resolveAndScrollElement(params.ref);
         return animateVisualTarget(hoverEl, '悬停', false, op).then(function () {
           hoverEl.dispatchEvent(createEvent('PointerEvent', 'pointerover', { bubbles: true }));
           hoverEl.dispatchEvent(createEvent('MouseEvent', 'mouseover', { bubbles: true }));
@@ -1290,6 +1276,16 @@
     });
   }
 
+  function finishOp(op, keepOverlayInFastMode) {
+    if (op.finished) return false;
+    op.finished = true;
+    detachTakeoverListeners();
+    if (!keepOverlayInFastMode || motionMode === 'smooth') hideOverlay();
+    runCleanups(op);
+    if (activeOp === op) activeOp = null;
+    return true;
+  }
+
   function handleActCall(callId, params) {
     if (activeOp) {
       postSessionMessage({
@@ -1313,12 +1309,7 @@
 
     executeAct(params, op).then(
       function (data) {
-        if (op.finished) return;
-        op.finished = true;
-        detachTakeoverListeners();
-        if (motionMode === 'smooth') hideOverlay();
-        runCleanups(op);
-        if (activeOp === op) activeOp = null;
+        if (!finishOp(op, true)) return;
         postSessionMessage({
           type: 'bridge.result',
           call_id: callId,
@@ -1327,12 +1318,7 @@
         });
       },
       function (err) {
-        if (op.finished) return;
-        op.finished = true;
-        detachTakeoverListeners();
-        hideOverlay();
-        runCleanups(op);
-        if (activeOp === op) activeOp = null;
+        if (!finishOp(op, false)) return;
         var code = (err && err.code) || 'action_failed';
         var message = (err && err.message) || 'Action execution failed';
         var payload = {
@@ -1361,7 +1347,6 @@
       trustedOrigin = event.origin;
       sessionNonce = msg.nonce;
       motionMode = msg.motion_mode === 'fast' ? 'fast' : 'smooth';
-      actorLabel = typeof msg.actor_label === 'string' ? msg.actor_label.slice(0, 80) : '';
       lastKnownUrl = getCurrentUrl();
       postSessionMessage({
         type: 'bridge.ready',
@@ -1380,9 +1365,6 @@
       if (msg.motion_mode === 'smooth' || msg.motion_mode === 'fast') {
         motionMode = msg.motion_mode;
       }
-      if (typeof msg.actor_label === 'string') {
-        actorLabel = msg.actor_label.slice(0, 80);
-      }
       return;
     }
 
@@ -1398,7 +1380,7 @@
           type: 'bridge.result',
           call_id: msg.call_id,
           ok: true,
-          data: takeSnapshot(msg.params),
+          data: takeSnapshot(),
         });
         return;
       }
@@ -1411,7 +1393,7 @@
           type: 'bridge.result',
           call_id: msg.call_id,
           ok: true,
-          data: getDiagnostics(msg.params),
+          data: getDiagnostics(),
         });
         return;
       }

@@ -445,10 +445,12 @@ func TestUIBridgeDynamicProxyHTMLInjection(t *testing.T) {
 			_, _ = w.Write(gzipBytes(t, []byte(`<!doctype html><html><body><p>Forced Gzip</p></body></html>`)))
 		case "/large":
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("ETag", `"large-plain-etag"`)
 			_, _ = w.Write([]byte(largeHTML))
 		case "/large-gzip.json":
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
 			w.Header().Set("Content-Encoding", "gzip")
+			w.Header().Set("ETag", `"large-gz-etag"`)
 			_, _ = w.Write(gzipBytes(t, []byte(largeHTML)))
 		case "/error":
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -574,6 +576,18 @@ func TestUIBridgeDynamicProxyHTMLInjection(t *testing.T) {
 			if len(body) != len(largeHTML) || strings.Contains(body, "/__artifact/ui-bridge.js") {
 				t.Fatalf("%s: expected >4MiB body unmodified (len %d, want %d)", path, len(body), len(largeHTML))
 			}
+			if path == "/large-gzip.json" {
+				if ce := resp.Header.Get("Content-Encoding"); ce != "" {
+					t.Fatalf("%s: expected Content-Encoding cleared after decompression passthrough, got %q", path, ce)
+				}
+				if etag := resp.Header.Get("ETag"); etag != "" {
+					t.Fatalf("%s: expected stale ETag cleared after decompression passthrough, got %q", path, etag)
+				}
+			} else {
+				if etag := resp.Header.Get("ETag"); etag != `"large-plain-etag"` {
+					t.Fatalf("%s: expected plain passthrough ETag preserved, got %q", path, etag)
+				}
+			}
 		}
 	})
 
@@ -659,6 +673,21 @@ func TestUIBridgeDynamicProxyHTMLInjection(t *testing.T) {
 				name:   "leaves_unrelated_csp_directives_unchanged",
 				policy: "frame-ancestors https://host.example",
 				want:   "frame-ancestors https://host.example",
+			},
+			{
+				name:   "handles_comma_separated_multi_policy_csp",
+				policy: "default-src 'none', script-src https://cdn.example.com",
+				want:   "default-src 'none'; script-src 'self', script-src https://cdn.example.com 'self'",
+			},
+			{
+				name:   "handles_comma_separated_mixed_unchanged_and_restricted_policies",
+				policy: "frame-ancestors https://host.example, default-src 'none'; img-src https:",
+				want:   "frame-ancestors https://host.example, default-src 'none'; img-src https:; script-src 'self'",
+			},
+			{
+				name:   "keeps_comma_separated_policies_unchanged_when_all_allow_self",
+				policy: "default-src 'self', script-src 'self' https://cdn.example.com",
+				want:   "default-src 'self', script-src 'self' https://cdn.example.com",
 			},
 		}
 
