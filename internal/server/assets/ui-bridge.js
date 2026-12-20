@@ -353,6 +353,11 @@
     } else if (isContentEditable) {
       var ceText = normalizeText(el.innerText || el.textContent || '');
       if (ceText) item.value = truncate(ceText, 200);
+    } else {
+      var visibleText = normalizeText(el.innerText || el.textContent || '');
+      if (visibleText && visibleText !== label) {
+        item.value = truncate(visibleText, 120);
+      }
     }
 
     if (tag === 'a') {
@@ -370,6 +375,11 @@
     var ariaSelected = el.getAttribute ? el.getAttribute('aria-selected') : null;
     if (ariaSelected === 'true') {
       item.selected = true;
+    }
+
+    var ariaExpanded = el.getAttribute ? el.getAttribute('aria-expanded') : null;
+    if (ariaExpanded === 'true' || ariaExpanded === 'false') {
+      item.expanded = ariaExpanded === 'true';
     }
 
     var isDisabled = Boolean(el.disabled) || (el.getAttribute && el.getAttribute('aria-disabled') === 'true');
