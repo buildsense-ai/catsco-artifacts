@@ -1750,3 +1750,54 @@ test('Slice 5: SPA history.pushState, popstate, and hashchange emit bridge.state
   assert.equal(navMsgs2.length, 2);
   assert.ok(navMsgs2[1].data.url.endsWith('#comments'));
 });
+
+test('Slice 2b: custom ARIA combobox with aria-label exposes current visible text as value and aria-expanded state', async () => {
+  const env = createBrowserEnv({ config: { allowedOrigins: [VALID_ORIGIN] } });
+  const { document } = env;
+  const combo = document.createElement('button');
+  combo.setAttribute('role', 'combobox');
+  combo.setAttribute('aria-label', '紧急程度');
+  combo.setAttribute('aria-expanded', 'false');
+  combo.textContent = '常规';
+  document.body.appendChild(combo);
+
+  const menu = document.createElement('div');
+  menu.setAttribute('role', 'listbox');
+  menu.style.display = 'none';
+  const optNormal = document.createElement('div');
+  optNormal.setAttribute('role', 'option');
+  optNormal.textContent = '常规';
+  const optUrgent = document.createElement('div');
+  optUrgent.setAttribute('role', 'option');
+  optUrgent.textContent = '加急';
+  menu.appendChild(optNormal);
+  menu.appendChild(optUrgent);
+  document.body.appendChild(menu);
+
+  combo.addEventListener('click', () => {
+    const opening = menu.style.display === 'none';
+    menu.style.display = opening ? 'block' : 'none';
+    combo.setAttribute('aria-expanded', String(opening));
+  });
+  optUrgent.addEventListener('click', () => {
+    combo.textContent = '加急';
+    menu.style.display = 'none';
+    combo.setAttribute('aria-expanded', 'false');
+  });
+
+  env.loadBridge();
+  env.connect({ motion_mode: 'fast' });
+
+  const snap1 = await env.callBridge('ui.snapshot', {}, { call_id: 'combo_snap_1' });
+  assert.equal(snap1.data.ok, true);
+  assert.equal(snap1.data.data.elements[0].label, '紧急程度');
+  assert.equal(snap1.data.data.elements[0].value, '常规');
+  assert.equal(snap1.data.data.elements[0].expanded, false);
+
+  const actRes = await env.callBridge('ui.act', { action: 'select', ref: 'e1', value: '加急' }, { call_id: 'combo_act_1' });
+  assert.equal(actRes.data.ok, true);
+  const comboAfter = actRes.data.data.snapshot.elements.find((e) => e.role === 'combobox');
+  assert.equal(comboAfter.label, '紧急程度');
+  assert.equal(comboAfter.value, '加急');
+  assert.equal(comboAfter.expanded, false);
+});
