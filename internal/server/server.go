@@ -41,10 +41,12 @@ type Config struct {
 	Scheme        string           // "http" or "https"
 	PublicPort    string           // optional public port (e.g. "18080"); derived from PublicBaseURL when omitted
 	PublicBaseURL string           // optional base URL for control-plane / Git Smart HTTP URLs
-	HandoffSecret   string           // shared HMAC secret for cross-domain handoff_code and catsco_app_session cookies
-	HandoffURL      string           // optional upstream handoff URL for unauthenticated browser visits to private/friends Artifacts
-	CLIDownloadsDir string           // optional directory served read-only under GET /dl/{filename}
-	Now             func() time.Time // optional clock override for deterministic testing
+	HandoffSecret          string           // shared HMAC secret for cross-domain handoff_code and catsco_app_session cookies
+	HandoffURL             string           // optional upstream handoff URL for unauthenticated browser visits to private/friends Artifacts
+	CLIDownloadsDir        string           // optional directory served read-only under GET /dl/{filename}
+	UIBridgeEnabled        bool             // enable edge-gateway /__artifact/ui-bridge.js hosting and HTML injection (requires non-empty UIBridgeAllowedOrigins)
+	UIBridgeAllowedOrigins []string         // exact allowed host parent origins (http(s)://host[:port]) for UI Bridge postMessage handshake
+	Now                    func() time.Time // optional clock override for deterministic testing
 }
 
 // Server serves both the control-plane API and hosted Artifact subdomain traffic.
@@ -54,6 +56,7 @@ type Server struct {
 	handoff         *auth.HandoffCodec
 	subdomainSuffix string
 	publicPort      string
+	uiBridgeScript  []byte
 	api             *http.ServeMux
 }
 
@@ -67,6 +70,7 @@ func New(cfg Config) *Server {
 	cfg.HandoffSecret = strings.TrimSpace(cfg.HandoffSecret)
 	cfg.HandoffURL = strings.TrimSpace(cfg.HandoffURL)
 	cfg.CLIDownloadsDir = strings.TrimSpace(cfg.CLIDownloadsDir)
+	cfg.UIBridgeAllowedOrigins = sanitizeUIBridgeAllowedOrigins(cfg.UIBridgeAllowedOrigins)
 	if cfg.Now == nil {
 		cfg.Now = time.Now
 	}
@@ -102,12 +106,18 @@ func New(cfg Config) *Server {
 		})
 	}
 
+	var uiBridgeScript []byte
+	if cfg.UIBridgeEnabled && len(cfg.UIBridgeAllowedOrigins) > 0 {
+		uiBridgeScript = buildUIBridgeScript(cfg.UIBridgeAllowedOrigins)
+	}
+
 	s := &Server{
 		cfg:             cfg,
 		grants:          grantSvc,
 		handoff:         auth.NewHandoffCodec(cfg.HandoffSecret, cfg.Now),
 		subdomainSuffix: subdomainSuffix,
 		publicPort:      publicPort,
+		uiBridgeScript:  uiBridgeScript,
 		api:             http.NewServeMux(),
 	}
 	if cfg.Pipeline != nil && cfg.Driver != nil {
@@ -732,6 +742,11 @@ func (s *Server) serveArtifactSubdomain(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 
+	if (r.Method == http.MethodGet || r.Method == http.MethodHead) && r.URL.Path == uiBridgeScriptPath {
+		s.handleSubdomainUIBridgeScript(w, r)
+		return
+	}
+
 	ident, usedAppSession, err := s.resolveSubdomainIdentity(r, art)
 	if err != nil {
 		writeError(w, http.StatusBadGateway, "auth_error", "failed to verify visitor identity")
@@ -767,11 +782,13 @@ func (s *Server) serveArtifactSubdomain(w http.ResponseWriter, r *http.Request, 
 	// either the static handler or the dynamic Artifact upstream.
 	stampCatscoHeaders(r.Header, art, ident)
 
+	injectUIBridge := s.shouldInjectUIBridgeForRelease(rel)
+
 	switch rel.Mode {
 	case contract.HostingModeStatic:
-		http.FileServer(http.Dir(rel.StoragePath)).ServeHTTP(w, r)
+		serveStaticWithUIBridge(w, r, rel.StoragePath, injectUIBridge)
 	case contract.HostingModeDynamic:
-		s.proxyDynamicRelease(w, r, art, rel, ident)
+		s.proxyDynamicRelease(w, r, art, rel, ident, injectUIBridge)
 	default:
 		writeError(w, http.StatusInternalServerError, "invalid_mode", "unsupported artifact hosting mode")
 	}
@@ -822,7 +839,7 @@ func (s *Server) resolveDynamicEndpoint(ctx context.Context, art contract.Artifa
 	return endpoint, err
 }
 
-func (s *Server) proxyDynamicRelease(w http.ResponseWriter, r *http.Request, art contract.Artifact, rel contract.Release, ident auth.Identity) {
+func (s *Server) proxyDynamicRelease(w http.ResponseWriter, r *http.Request, art contract.Artifact, rel contract.Release, ident auth.Identity, injectUIBridge bool) {
 	if s.cfg.Driver == nil {
 		writeError(w, http.StatusBadGateway, "runtime_unavailable", "dynamic runtime driver is not configured")
 		return
@@ -846,11 +863,17 @@ func (s *Server) proxyDynamicRelease(w http.ResponseWriter, r *http.Request, art
 			// Never forward raw Visitor credentials to untrusted Artifact containers.
 			pr.Out.Header.Del("Authorization")
 			pr.Out.Header.Del("Cookie")
+			if injectUIBridge && isHTMLCandidateRequest(pr.In) {
+				pr.Out.Header.Del("Accept-Encoding")
+			}
 			stampCatscoHeaders(pr.Out.Header, art, ident)
 		},
 		ErrorHandler: func(rw http.ResponseWriter, _ *http.Request, _ error) {
 			writeError(rw, http.StatusBadGateway, "runtime_proxy_error", "failed to reach artifact runtime")
 		},
+	}
+	if injectUIBridge {
+		proxy.ModifyResponse = modifyDynamicUIBridgeResponse
 	}
 	proxy.ServeHTTP(w, r)
 }

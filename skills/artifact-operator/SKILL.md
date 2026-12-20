@@ -14,6 +14,8 @@ Activate this Skill immediately whenever ANY of the following is true:
 - The user mentions or pastes an **Artifact** ID (`art_...`) or a hosted **Artifact** URL (`https://<slug>.app.catsco.fun` or `https://<slug>.app.catsco.fun:<port>`).
 - The user asks you to read, list, add, update, delete, or trigger something inside an existing **Artifact** (e.g. "add a task to the board in the sidebar", "summarize my notes in this app", "check what actions this Artifact supports").
 
+> **Live UI Bridge coexistence**: When live `sidebar_ui_*` native tools are active for an open sidebar and the user wants direct UI interaction, prefer `sidebar_ui_*`; use `artifact-cli` for headless, background, batch, or non-sidebar workflows.
+
 ## Hard Rules (Strictly Forbidden Actions)
 
 1. **NEVER grep, search, or read local workspace files** to look for the **Artifact**'s source code, data files, or endpoints. Live **Artifact**s are hosted remotely on `catsco-artifacts`, and you may not even have built them.
